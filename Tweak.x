@@ -32,7 +32,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <dlfcn.h>
 
-#define PIP_BUILD_TAG @"v0.41-bare"
+#define PIP_BUILD_TAG @"v0.41b-barefix"
 #define PIP_NOTIFY "com.zlhkf.pipbar.reload"
 #define PIP_NOTIFY_S @"com.zlhkf.pipbar.reload"
 
@@ -528,6 +528,7 @@ static BOOL pipHostIsReal(UIView *host) {
 static BOOL gPickQuiet = NO;
 #define PIP_PICK_LOG(fmt, ...) do { if (!gPickQuiet) PIPLog(fmt, ##__VA_ARGS__); } while (0)
 static int gTickN = 0;   // 真宿主未找到时的重扫节流计数（每 5 帧 ≈ 12Hz）
+static int gBareDiagN = 0;  // v0.41b：极简模式诊断日志节流
 
 // v0.16：FreePIP 式长按解吸 —— 系统 PiP 用 NSLayoutConstraint 把窗口钉在屏幕边缘，
 // 拖动时会被"吸"回边缘。FreePIP（sohsatoh，GPL-3，此处仅参考机制、代码独立实现）
@@ -827,14 +828,18 @@ static void pipSwizzlePointInsideOn(Class cls) {
         // 中间 30% 留作死区穿透给系统原生 PiP 控制（播放/暂停等），否则系统自带控制条点不到。
         // 拖动仍由系统 pan（挂在窗口祖先上）接管窗口 ⇒ 既保留拖动换位、又支持点按快进退。
         UIView *host = gVideoHost;
-        if (host != nil && CGRectGetWidth(self.trackRect) > 1.0) {
+        // v0.41b：极简模式即使没探到时长（trackRect=0），也要接管视频区手势 —— 否则
+        // 中间双击还原/左右快进退全部失效，表现就像「原生操作、没效果」。
+        BOOL hasTrack = CGRectGetWidth(self.trackRect) > 1.0;
+        if (host != nil && (hasTrack || gBareMode)) {
             CGRect vr = [host convertRect:host.bounds toView:self];
             if (CGRectContainsPoint(vr, point)) {
                 NSInteger zone = pipSkipZone(point, vr);
                 if (zone != 0) return self;   // 左/右 → 接管快进退
                 // v0.41 极简模式：中间（非顶部）归本壳，供 fullTap 双击还原
                 if (gBareMode && pipBareRestoreZone(point, vr)) return self;
-                return nil;                   // 其余死区 → 穿透给系统原生控制
+                if (gBareMode) return self;   // 极简：无时长时中间也归本壳（双击还原仍可用）
+                return nil;                   // 外框模式其余死区 → 穿透给系统原生控制
             }
             // v0.38：外框 / 底部黑边（我们自己画出去的部分，系统在这一圈没有任何控件）
             // 旧逻辑一律 return nil ⇒ 双击在那里收不到触摸。改为放行，专门给 fullTap 用：
@@ -1499,7 +1504,12 @@ static NSString *pipTimeText(double sec) {
     // 用户截图实锤）误判成全屏而整壳隐藏。只有宽、高同时 ≈ 屏幕才算全屏播放。
     CGSize scr = [UIScreen mainScreen].bounds.size;
     gExpandedUI = vrW > scr.width * 0.95 && vrH > scr.height * 0.95;
-    self.hidden = !gEnabled || (!gShowFrame && !gShowBarProgress) || gExpandedUI;
+    // v0.41b：极简模式的可见性只看进度条开关（外框本就不画），避免用户关了「显示外框」
+    // 后整壳被隐藏 ⇒ 进度条也没了、表现像没效果。
+    BOOL hiddenNow = gBareMode
+        ? (!gEnabled || !gShowBarProgress || gExpandedUI)
+        : (!gEnabled || (!gShowFrame && !gShowBarProgress) || gExpandedUI);
+    self.hidden = hiddenNow;
 
     CGRect outer = CGRectMake(CGRectGetMinX(vr) - sw, CGRectGetMinY(vr) - sw,
                               vrW + sw * 2.0, vrH + sw + bh);
@@ -1593,7 +1603,10 @@ static NSString *pipTimeText(double sec) {
     (void)link;
     PIPFrameView *f = gInstalledFrame;
     if (f == nil) { gLastVR = (CGRect){{0,0},{0,0}}; return; }
-    if (!gShowFrame && !gShowBarProgress) { gLastVR = (CGRect){{0,0},{0,0}}; return; }
+    // v0.41b：极简模式只看进度条开关，别因「显示外框」关了就把心跳整个停掉
+    if (gBareMode ? !gShowBarProgress : (!gShowFrame && !gShowBarProgress)) {
+        gLastVR = (CGRect){{0,0},{0,0}}; return;
+    }
     // v0.8 关键修复：只要还不是真视频宿主（PGLayerHost*）就节流重扫。
     // v0.7 只在 host 无尺寸时重扫 —— 但 fallback 全屏容器 PGHitTestExtendableView
     // 装完第一帧就有尺寸 ⇒ 重扫停摆 ⇒ 壳锁死在全屏容器上 ⇒ gExpandedUI 误判 ⇒ 整壳隐藏
@@ -1617,6 +1630,21 @@ static NSString *pipTimeText(double sec) {
     pipMRRefresh();
     // v0.15：每帧轻量刷新进度条（只改三个 layer 的 path/frame，不做布局，开销极小）
     [gInstalledFrame pipRefreshProgress];
+
+    // v0.41b：极简模式进度条画在视频内底部，原生 chrome 可能把它盖住/抢触摸 ⇒
+    // 每帧把壳提到最前（安装时 bring 一次不够，原生控制条会动态提层）。仅极简模式，开销极小。
+    if (gBareMode && f.superview != nil) {
+        [f.superview bringSubviewToFront:f];
+    }
+    // ASCII 诊断（CJK 字面量会被本工具链剥离，故用纯 ASCII key）—— 每 ~2s 一行
+    if (gBareMode && (gBareDiagN++ % 120) == 0) {
+        NSUInteger idx = (f.superview != nil)
+            ? [f.superview.subviews indexOfObject:f] : NSNotFound;
+        PIPLog(@"BARE diag dur=%.2f showBar=%d hidden=%d trackW=%.0f subIdx=%lu/%lu win=%d",
+               gMRDuration, gShowBarProgress, f.hidden, CGRectGetWidth(f.trackRect),
+               (unsigned long)idx, (unsigned long)(f.superview != nil ? f.superview.subviews.count : 0),
+               f.window != nil);
+    }
 
     // v0.11：装壳时若还没进窗口（canvas.window == nil），这里补 swizzle PiP 窗口
     if (gExtendHit && gInstalledFrame != nil) {
