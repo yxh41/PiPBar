@@ -32,7 +32,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <dlfcn.h>
 
-#define PIP_BUILD_TAG @"v0.42-diagfix"
+#define PIP_BUILD_TAG @"v0.43-subtitlefade"
 #define PIP_NOTIFY "com.zlhkf.pipbar.reload"
 #define PIP_NOTIFY_S @"com.zlhkf.pipbar.reload"
 
@@ -512,6 +512,10 @@ static __weak UIView *gVideoHost = nil;
 
 static BOOL gExpandedUI = NO;              // PiP 展开成大窗时把壳和按钮都收起来
 static PIPFrameView *gInstalledFrame = nil;   // 当前壳（reload 与 play/pause 图标刷新都要用，前置声明）
+// v0.43：极简模式「静置淡出」—— 进度条压在画面内底部会挡字幕，无触摸 3s 后把
+// bar/track/fill/A-B 带整体淡到 0.10，手指一碰画面立即恢复；拖动中永不淡出。
+static double gLastInteractAt = 0;            // 最后一次触摸画面 / 拖动进度条的时间戳
+static BOOL gBarsDimmed = NO;                 // 当前是否处于淡出态（仅状态翻转时才设动画，防每帧重设）
 // 显示链心跳（无卡顿版）：只在「画布局部视频矩形」真变化时才 setNeedsLayout。
 // 拖动时窗口移动、但画布局部几何不变 ⇒ 不重画 ⇒ 不卡；只有 resize/expand 才重画。
 static CADisplayLink *gSyncLink = nil;
@@ -832,6 +836,8 @@ static void pipSwizzlePointInsideOn(Class cls) {
 // 整层透明铺在容器上：只有摸到按钮/进度条才接管，其余穿透（保住 PiP 原生拖动/单击/双击手势）
 // v0.16 自由摆放态例外：此时壳必须接收视频区的拖动/长按/双指，否则无法移动窗口。
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    // v0.43：任何一次触摸（含穿透给系统的）都先记一次交互时间 —— 静置淡出的「唤醒」依据。
+    gLastInteractAt = [[NSDate date] timeIntervalSinceReferenceDate];
     UIView *hit = [super hitTest:point withEvent:event];
     if (hit == self) {
         if (gFreeMove) return self;      // 自由态：接管视频区手势
@@ -1207,6 +1213,34 @@ static NSString *pipTimeText(double sec) {
             BOOL hiddenNow = !gEnabled || !gShowBarProgress || gExpandedUI;
             if (self.hidden != hiddenNow) self.hidden = hiddenNow;
         }
+    }
+    // v0.43：极简模式静置淡出 —— 进度条压在画面内底部会挡字幕，无触摸 3s 后把
+    // bar/track/fill/A-B 带整体淡到 0.10；手指一碰画面（hitTest 已刷新时间戳）立即恢复；
+    // 拖动中（seeking）不计入静置，持续刷新时间戳，松手后从 0 重新计时。
+    if (gBareMode) {
+        double nowTs = [[NSDate date] timeIntervalSinceReferenceDate];
+        if (gLastInteractAt <= 0.0) gLastInteractAt = nowTs;   // 首帧给 3 秒宽限
+        if (self.seeking) gLastInteractAt = nowTs;             // 拖动中持续刷新
+        BOOL wantDim = (!self.seeking && (nowTs - gLastInteractAt > 3.0));
+        if (wantDim != gBarsDimmed) {
+            gBarsDimmed = wantDim;
+            CGFloat a = wantDim ? 0.10 : 1.0;
+            [CATransaction begin];
+            [CATransaction setDisableActions:NO];
+            [CATransaction setAnimationDuration:0.3];
+            self.barLayer.opacity = a;
+            self.trackLayer.opacity = a;
+            self.fillLayer.opacity = a;
+            self.abBandLayer.opacity = a;
+            [CATransaction commit];
+        }
+    } else if (gBarsDimmed) {
+        // 退出极简模式：立即把可能残留的淡出透明度还原
+        gBarsDimmed = NO;
+        self.barLayer.opacity = 1.0;
+        self.trackLayer.opacity = 1.0;
+        self.fillLayer.opacity = 1.0;
+        self.abBandLayer.opacity = 1.0;
     }
     BOOL show = haveDur && !gExpandedUI && gEnabled && gShowBarProgress;
     self.trackLayer.hidden = !show;
