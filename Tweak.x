@@ -32,7 +32,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <dlfcn.h>
 
-#define PIP_BUILD_TAG @"v0.41b-barefix"
+#define PIP_BUILD_TAG @"v0.41c-barevisfix"
 #define PIP_NOTIFY "com.zlhkf.pipbar.reload"
 #define PIP_NOTIFY_S @"com.zlhkf.pipbar.reload"
 
@@ -1169,6 +1169,24 @@ static NSString *pipTimeText(double sec) {
         gABStart = -1; gABEnd = -1; gABActive = NO; gABDuration = 0;
         PIPLog(@"AB 复读：总时长漂移，自动清除");
     }
+    // v0.41c：极简模式每帧用【当前真宿主】纠正 gExpandedUI + self.hidden ——
+    // 真机日志 dur/track/win 全正常但 hidden=1。根因：安装首帧 host 是全屏 fallback
+    // （PGHitTestExtendableView ≈全屏）⇒ layoutSubviews 把 gExpandedUI=YES、self.hidden=YES；
+    // 真宿主 PGLayerHostView（183x103）到位后 setNeedsLayout 未再触发 / 1514 行早退 ⇒
+    // 状态卡死。这里每帧按 host.frame 纠正（frame 必有尺寸；不用 bounds——CALayer
+    // host 的 bounds 常为 0 会被 1514 早退绕过；也不要求 window 非 nil）。
+    if (gBareMode) {
+        UIView *liveHost = gVideoHost;
+        if (liveHost != nil) {
+            CGRect hf = liveHost.frame;
+            CGSize scr = [UIScreen mainScreen].bounds.size;
+            BOOL expandedNow = CGRectGetWidth(hf) > scr.width * 0.95
+                            && CGRectGetHeight(hf) > scr.height * 0.95;
+            if (expandedNow != gExpandedUI) gExpandedUI = expandedNow;
+            BOOL hiddenNow = !gEnabled || !gShowBarProgress || gExpandedUI;
+            if (self.hidden != hiddenNow) self.hidden = hiddenNow;
+        }
+    }
     BOOL show = haveDur && !gExpandedUI && gEnabled && gShowBarProgress;
     self.trackLayer.hidden = !show;
     self.fillLayer.hidden = !show;
@@ -1640,8 +1658,11 @@ static NSString *pipTimeText(double sec) {
     if (gBareMode && (gBareDiagN++ % 120) == 0) {
         NSUInteger idx = (f.superview != nil)
             ? [f.superview.subviews indexOfObject:f] : NSNotFound;
-        PIPLog(@"BARE diag dur=%.2f showBar=%d hidden=%d trackW=%.0f subIdx=%lu/%lu win=%d",
-               gMRDuration, gShowBarProgress, f.hidden, CGRectGetWidth(f.trackRect),
+        UIView *lh = gVideoHost;
+        PIPLog(@"BARE diag dur=%.2f showBar=%d hidden=%d expanded=%d host=%@ trackW=%.0f subIdx=%lu/%lu win=%d",
+               gMRDuration, gShowBarProgress, f.hidden, gExpandedUI,
+               lh != nil ? NSStringFromClass(lh.class) : @"nil",
+               CGRectGetWidth(f.trackRect),
                (unsigned long)idx, (unsigned long)(f.superview != nil ? f.superview.subviews.count : 0),
                f.window != nil);
     }
