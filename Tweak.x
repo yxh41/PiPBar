@@ -32,7 +32,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <dlfcn.h>
 
-#define PIP_BUILD_TAG @"v0.41c-barevisfix"
+#define PIP_BUILD_TAG @"v0.42-diagfix"
 #define PIP_NOTIFY "com.zlhkf.pipbar.reload"
 #define PIP_NOTIFY_S @"com.zlhkf.pipbar.reload"
 
@@ -562,6 +562,27 @@ static BOOL pipShouldBlockSystemPan(UIPanGestureRecognizer *sender) {
     if (gEpisodeActive) return YES;  // v0.37d：已判为竖向切集手势，别再让窗口跟着跑
     if (pipSystemPanHitHotZone(sender)) return YES;  // v0.29：快照态进度条热区也吞系统 pan
     return NO;
+}
+
+// v0.42：system pan 被拦的日志降频 —— 一次拖动每个 pan 回调都打一行会刷屏数百行
+// （真机日志实锤）。只在「刚开始拦」与「状态组合变化」时打一行，之后每 60 次补一行
+// 证明还在拦；手势结束后重置，保证下一次 dragging 一定有起始行。
+static int gPanBlockLogN = 0;
+static int gPanBlockLastKey = -1;
+static void pipLogPanBlock(UIPanGestureRecognizer *sender) {
+    int key = (gSeekBusy ? 1 : 0) | (gFreeMove ? 2 : 0) | (gEpisodeActive ? 4 : 0)
+            | (pipSystemPanHitHotZone(sender) ? 8 : 0);
+    BOOL show = (key != gPanBlockLastKey) || (gPanBlockLogN % 60 == 0);
+    gPanBlockLastKey = key;
+    gPanBlockLogN++;
+    if (sender.state == UIGestureRecognizerStateEnded
+        || sender.state == UIGestureRecognizerStateCancelled) {
+        gPanBlockLogN = 0; gPanBlockLastKey = -1;
+    }
+    if (show) {
+        PIPLog(@"system pan blocked: free=%d seek=%d hot=%d",
+               gFreeMove, gSeekBusy, pipSystemPanHitHotZone(sender));
+    }
 }
 
 // 自由态的变换目标：必须是 PiP content view（PGHitTestExtendableView）而不是内层
@@ -1210,6 +1231,9 @@ static NSString *pipTimeText(double sec) {
             gMRUpdatedAt = [[NSDate date] timeIntervalSinceReferenceDate];
             gSeekSettleUntil = gMRUpdatedAt + 1.0;
             gSeekHoldEla = target;
+            // v0.42：A-B 跳回不是用户 seek —— 清掉上一次手动拖动的陈旧目标，
+            // 避免随后 MR 上报的 seek 校验拿旧值误报 +2.20s 假偏差。
+            gSeekTargetSec = 0.0;
             PIPLog(@"AB 复读：跳回 A = %.2fs", target);
         }
     }
@@ -1335,6 +1359,10 @@ static NSString *pipTimeText(double sec) {
             }
             gMRElapsed = target;   // 立即本地校准，避免拉回旧位置
             gMRUpdatedAt = [[NSDate date] timeIntervalSinceReferenceDate];
+            // v0.42：校验目标只在这里（真正发出 seek 后）登记一次。旧代码写在 if 块外，
+            // 手势 Ended/Cancelled/Failed 重复进入时会把陈旧 gDragTargetSec 反复重灌 ⇒
+            // 同一目标打出多次「seek 校验」（真机一次拖动刷 4 行）。
+            gSeekTargetSec = target;
         }
         self.seeking = NO;
         // 进入宽限期：gSeekBusy 保持，心跳暂不覆盖进度（给 App 处理 seek 的时间，避免松手被旧进度拽回）
@@ -1342,7 +1370,6 @@ static NSString *pipTimeText(double sec) {
         // 进度按「目标位」外推、而 App 实际在别处 ⇒ 用户看到「进度条自己走时跟视频不同步」。
         // 同步优先：只留 0.8s 让 App 处理 seek，之后立刻以 App 上报为准。
         gSeekGraceUntil = [[NSDate date] timeIntervalSinceReferenceDate] + 0.8;
-        gSeekTargetSec = gDragTargetSec;   // 用全局量（target 是上面 if 块的局部变量，此处已出作用域）
         if (gFreePan != nil) gFreePan.enabled = gFreeMove;   // v0.28：拖动结束恢复自由态拖动
         [self pipRefreshProgress];
         return;
@@ -1932,8 +1959,7 @@ static BOOL pipHandleEpisodePan(UIPanGestureRecognizer *sender) {
     // v0.36：单指上下滑切集 —— 竖向位移超阈值即拦截系统窗口拖动并发 MR 下一/上一集命令。
     if (pipHandleEpisodePan(sender)) { PIPLog(@"episode consumed (vertical swipe)"); return; }
     if (pipShouldBlockSystemPan(sender)) {
-        PIPLog(@"system pan blocked: free=%d seek=%d hot=%d",
-               gFreeMove, gSeekBusy, pipSystemPanHitHotZone(sender));
+        pipLogPanBlock(sender);   // v0.42：降频，避免一次拖动刷屏数百行
         return;
     }
     %orig;
@@ -1951,8 +1977,7 @@ static BOOL pipHandleEpisodePan(UIPanGestureRecognizer *sender) {
     // v0.36：单指上下滑切集（同 handlePanGesture 逻辑，两套交互控制器都要覆盖）
     if (pipHandleEpisodePan(sender)) { PIPLog(@"episode consumed (vertical swipe)"); return; }
     if (pipShouldBlockSystemPan(sender)) {
-        PIPLog(@"system pan blocked: free=%d seek=%d hot=%d",
-               gFreeMove, gSeekBusy, pipSystemPanHitHotZone(sender));
+        pipLogPanBlock(sender);   // v0.42：降频，避免一次拖动刷屏数百行
         return;
     }
     %orig;
