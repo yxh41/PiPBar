@@ -32,7 +32,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <dlfcn.h>
 
-#define PIP_BUILD_TAG @"v0.40-abrepeat"
+#define PIP_BUILD_TAG @"v0.41-bare"
 #define PIP_NOTIFY "com.zlhkf.pipbar.reload"
 #define PIP_NOTIFY_S @"com.zlhkf.pipbar.reload"
 
@@ -58,6 +58,9 @@ static double gABStart = -1;         // A 点（循环起点，绝对秒）；-1
 static double gABEnd = -1;           // B 点（循环终点）
 static BOOL gABActive = NO;          // A、B 皆设且 B>A ⇒ 进入循环
 static double gABDuration = 0;       // 设 A 时的总时长，用于检测换片/换集失效
+
+// v0.41：极简模式（无外框，进度条画进视频画面内底部，双击还原走中间死区）
+static BOOL gBareMode = NO;          // 默认关：保持原外框模式；开：不画外框壳、进度条内移
 
 // roothide per-app 容器隔离：Settings 里 CFPreferences 写的域，SpringBoard 读不到
 // （MapAdKiller/Oback 双双踩实）。范式同款：全局 plist 文件直读，两个进程命中同一物理文件。
@@ -99,6 +102,7 @@ static void pipReadPrefs(void) {
     if ((v = pipPref(@"ABRepeat")) != nil) gABRepeat = [v boolValue];
     // v0.40：A-B 开关关闭时立即清除已设点，避免残留循环
     if (!gABRepeat) { gABStart = -1; gABEnd = -1; gABActive = NO; gABDuration = 0; }
+    if ((v = pipPref(@"BareMode")) != nil) gBareMode = [v boolValue];
     if ((v = pipPref(@"FrameColor")) != nil) {
         NSInteger c = [v integerValue];
         if (c >= 0 && c <= 2) gFrameColor = c;
@@ -447,6 +451,17 @@ static NSInteger pipSkipZone(CGPoint p, CGRect vr) {
     return (p.x < leftEdge) ? -1 : 1;
 }
 
+// v0.41：极简模式双击还原的落点 —— 视频横向中间 30%，且避开顶部 1/3（系统原生按钮区）。
+// 左右两侧仍归 skipTap 单击快进退，互不冲突，双击无需等 skipTap 判定 ⇒ 零延迟。
+static BOOL pipBareRestoreZone(CGPoint p, CGRect vr) {
+    if (vr.size.width < 8.0 || vr.size.height < 8.0) return NO;
+    if (!CGRectContainsPoint(vr, p)) return NO;
+    if (p.y < CGRectGetMinY(vr) + vr.size.height * 0.33) return NO;
+    CGFloat leftEdge  = CGRectGetMinX(vr) + vr.size.width * 0.35;
+    CGFloat rightEdge = CGRectGetMaxX(vr) - vr.size.width * 0.35;
+    return (p.x >= leftEdge && p.x <= rightEdge);
+}
+
 @interface PIPFrameView : UIView <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) CAShapeLayer *caseLayer;
 @property (nonatomic, strong) CAShapeLayer *edgeLayer;
@@ -482,6 +497,8 @@ static NSInteger pipSkipZone(CGPoint p, CGRect vr) {
 @property (nonatomic, assign) CGRect trackRect;
 - (void)pipSelfHeal;
 - (void)pipRefreshProgress;
+// v0.41：进度条热区统一入口（hitTest / 各手势仲裁 / seek / A-B 共用，避免热区不一致）
+- (CGRect)pipTrackHotRect;
 // v0.26：必须在 @interface 里声明 —— pipApplyFreeMovePref 是文件级静态函数，
 // 位于 @implementation 之前，只认 @interface 里声明过的 selector
 - (void)pipLayoutCloseButton;
@@ -534,7 +551,7 @@ static BOOL pipSystemPanHitHotZone(UIPanGestureRecognizer *sender) {
     PIPFrameView *cv = gInstalledFrame;
     if (cv == nil || CGRectGetWidth(cv.trackRect) <= 1.0) return NO;
     CGPoint p = [sender locationInView:cv];
-    CGRect hot = CGRectInset(cv.trackRect, -8.0, -20.0);
+    CGRect hot = [cv pipTrackHotRect];
     return CGRectContainsPoint(hot, p);
 }
 
@@ -803,7 +820,7 @@ static void pipSwizzlePointInsideOn(Class cls) {
             // 旧代码这里是 (0, -12)，而仲裁用的是 (-8, -20) ⇒ 落在 ±12~±20 这一圈的触摸
             // 既进不了进度条手势（hitTest 已 return nil，手势根本收不到），又被放给系统
             // ⇒ 「拖进度条时窗口跟着动」（真机反馈）。两边统一成 (-8, -20)。
-            CGRect hot = CGRectInset(self.trackRect, -8.0, -20.0);
+            CGRect hot = [self pipTrackHotRect];
             if (CGRectContainsPoint(hot, point)) return self;
         }
         // v0.32：视频主体 —— 仅左右两侧（外 35%）归本壳接管快进退，
@@ -815,7 +832,9 @@ static void pipSwizzlePointInsideOn(Class cls) {
             if (CGRectContainsPoint(vr, point)) {
                 NSInteger zone = pipSkipZone(point, vr);
                 if (zone != 0) return self;   // 左/右 → 接管快进退
-                return nil;                   // 中间死区 → 穿透给系统原生控制
+                // v0.41 极简模式：中间（非顶部）归本壳，供 fullTap 双击还原
+                if (gBareMode && pipBareRestoreZone(point, vr)) return self;
+                return nil;                   // 其余死区 → 穿透给系统原生控制
             }
             // v0.38：外框 / 底部黑边（我们自己画出去的部分，系统在这一圈没有任何控件）
             // 旧逻辑一律 return nil ⇒ 双击在那里收不到触摸。改为放行，专门给 fullTap 用：
@@ -836,6 +855,13 @@ static void pipSwizzlePointInsideOn(Class cls) {
     if ([super pointInside:point withEvent:event]) return YES;
     if (self.hidden || self.hitRect.size.width < 1.0) return NO;
     return CGRectContainsPoint(self.hitRect, point);
+}
+
+// v0.41：进度条热区统一入口 —— 外框模式 ±(8,20)；极简模式进度条在画面内底部，
+// 上扩 20 会吃掉视频主体、下探到画面外，故收窄为 ±(8,12)。
+- (CGRect)pipTrackHotRect {
+    if (CGRectGetWidth(self.trackRect) <= 1.0) return CGRectZero;
+    return CGRectInset(self.trackRect, -8.0, gBareMode ? -12.0 : -20.0);
 }
 
 // 自愈：安装瞬间父 bounds 可能是 0，autoresize 救不回来 —— 每次布局先对齐父 bounds
@@ -863,7 +889,7 @@ static void pipSwizzlePointInsideOn(Class cls) {
     if (gr == self.seekPan || gr == self.seekTap) {
         // 进度条手势只在热区内参与；热区外拒绝 begin，把手势位让出来
         if (CGRectGetWidth(self.trackRect) > 1.0) {
-            CGRect hot = CGRectInset(self.trackRect, -8.0, -20.0);
+            CGRect hot = [self pipTrackHotRect];
             return CGRectContainsPoint(hot, [gr locationInView:self]);
         }
         return NO;
@@ -872,7 +898,7 @@ static void pipSwizzlePointInsideOn(Class cls) {
         // 进度条热区交给 seekTap；关闭按钮交给 closeTap；其余（视频主体）才归快进退
         CGPoint p = [gr locationInView:self];
         if (CGRectGetWidth(self.trackRect) > 1.0) {
-            CGRect hot = CGRectInset(self.trackRect, -8.0, -20.0);
+            CGRect hot = [self pipTrackHotRect];
             if (CGRectContainsPoint(hot, p)) return NO;
         }
         if (gFreeMove && !CGRectIsEmpty(self.closeFrame)
@@ -894,21 +920,21 @@ static void pipSwizzlePointInsideOn(Class cls) {
         // v0.38 双击：进度条归 seek、关闭按钮归 closeTap；其余（外框/黑边）都认。
         CGPoint p = [gr locationInView:self];
         if (CGRectGetWidth(self.trackRect) > 1.0) {
-            CGRect hot = CGRectInset(self.trackRect, -8.0, -20.0);
+            CGRect hot = [self pipTrackHotRect];
             if (CGRectContainsPoint(hot, p)) return NO;
         }
         if (gFreeMove && !CGRectIsEmpty(self.closeFrame)
             && CGRectContainsPoint(self.closeFrame, p)) return NO;
-        // v0.38b：双击还原只落在「视频矩形之外」（外框 + 底部黑边），不在视频主体内。
-        // 这样视频左右侧单击快进/快退即时生效、不再等双击判定（~0.35s 延迟彻底消除）；
-        // 双击还原的落点退回「外框边框 + 底部黑边」—— 那里本就没有任何单击操作，不冲突。
-        // requireGestureRecognizerToFail 仍保留：视频区内 fullTap 这里直接 return NO
-        // ⇒ 立即失败 ⇒ skipTap 立即起手，零延迟。
         UIView *host = gVideoHost;
-        if (host != nil) {
-            CGRect vr = [host convertRect:host.bounds toView:self];
-            if (CGRectContainsPoint(vr, p)) return NO;
+        CGRect vr = (host != nil) ? [host convertRect:host.bounds toView:self] : CGRectZero;
+        // v0.41 极简模式：无外框可点，双击还原改落「视频横向中间 30%（避开顶部 1/3）」。
+        // 左右两侧 fullTap 直接 return NO ⇒ skipTap 立即起手，单击快进退零延迟不变。
+        if (gBareMode) {
+            return (host != nil) ? pipBareRestoreZone(p, vr) : NO;
         }
+        // v0.38b 外框模式：双击还原只落在「视频矩形之外」（外框 + 底部黑边），不在视频主体内。
+        // requireGestureRecognizerToFail 保留：视频区内 fullTap 直接 NO ⇒ skipTap 立即起手。
+        if (host != nil && CGRectContainsPoint(vr, p)) return NO;
         return YES;
     }
     if (gr == gFreePan) {
@@ -917,7 +943,7 @@ static void pipSwizzlePointInsideOn(Class cls) {
             && CGRectContainsPoint(self.closeFrame, [gr locationInView:self])) return NO;
         // 热区内让给进度条（避免「拖进度条窗口跟着跑」），其余放行
         if (CGRectGetWidth(self.trackRect) > 1.0) {
-            CGRect hot = CGRectInset(self.trackRect, -8.0, -20.0);
+            CGRect hot = [self pipTrackHotRect];
             if (CGRectContainsPoint(hot, [gr locationInView:self])) return NO;
         }
         return YES;
@@ -927,7 +953,7 @@ static void pipSwizzlePointInsideOn(Class cls) {
         // v0.40：仅在进度条热区、且 A-B 开关开启时生效；否则让出（不拦截）
         if (!gABRepeat) return NO;
         if (CGRectGetWidth(self.trackRect) > 1.0) {
-            CGRect hot = CGRectInset(self.trackRect, -8.0, -20.0);
+            CGRect hot = [self pipTrackHotRect];
             return CGRectContainsPoint(hot, [gr locationInView:self]);
         }
         return NO;
@@ -1248,7 +1274,7 @@ static NSString *pipTimeText(double sec) {
     // v0.20：热区从 ±14pt 放宽到 **±20pt**。进度条本身只有 3pt 高，
     // 原热区虽加了 14pt 上下，但用户反馈「很难拉动」—— 手指按不准 3pt 细线。
     // 进度条位于底部黑边内，±20pt 不会侵入视频画面区。
-    CGRect hot = CGRectInset(self.trackRect, -8.0, -20.0);
+    CGRect hot = [self pipTrackHotRect];
     if (!CGRectContainsPoint(hot, p)) return;
 
     if (gr.state == UIGestureRecognizerStateBegan) {
@@ -1418,7 +1444,7 @@ static NSString *pipTimeText(double sec) {
     if (gr.state != UIGestureRecognizerStateBegan) return;
     if (!gABRepeat) return;                 // 开关关闭则忽略（仲裁已拦，双保险）
     if (gMRDuration <= 1.0) return;         // 无总时长（直播/红果式冻结）不设点
-    CGRect hot = CGRectInset(self.trackRect, -8.0, -20.0);
+    CGRect hot = [self pipTrackHotRect];
     CGPoint p = [gr locationInView:self];
     if (!CGRectContainsPoint(hot, p)) return;
     double cur = [self pipCurrentSeconds];
@@ -1477,8 +1503,8 @@ static NSString *pipTimeText(double sec) {
 
     CGRect outer = CGRectMake(CGRectGetMinX(vr) - sw, CGRectGetMinY(vr) - sw,
                               vrW + sw * 2.0, vrH + sw + bh);
-    // 命中区 = 整个外框（含底部黑边）—— 供 pointInside 扩展用
-    self.hitRect = outer;
+    // 命中区：外框模式 = 整个外框（含底部黑边）；极简模式无外框，清空避免吞掉画面触摸
+    self.hitRect = gBareMode ? CGRectZero : outer;
     // 圆角：内洞贴视频自身圆角，外圈随边宽外扩
     CGFloat innerR = host.layer.cornerRadius;
     if (innerR < 2.0 || innerR > 40.0) innerR = 16.0;
@@ -1487,7 +1513,8 @@ static NSString *pipTimeText(double sec) {
     // sw==0（外框宽度拉到 0）时：顶/左右边框消失，但**底部黑边 + 进度条照常**。
     // v0.18 误用 `sw >= 0.5` 一刀切把整圈壳都关掉 ⇒ 用户反馈「外边框又没了」。
     // 正确做法：壳照常绘制（覆盖整个黑边区），只是向外扩的 sw=0 ⇒ 顶/左右无边框。
-    BOOL wantCase = gShowFrame && !gExpandedUI;
+    // v0.41：极简模式强制不画外框（caseLayer/edgeLayer），但仍画进度条
+    BOOL wantCase = gShowFrame && !gBareMode && !gExpandedUI;
     self.caseLayer.hidden = !wantCase;
     self.edgeLayer.hidden = !wantCase;
     if (wantCase && outer.size.width > 8.0 && outer.size.height > 8.0) {
@@ -1515,7 +1542,10 @@ static NSString *pipTimeText(double sec) {
         // v0.20：轨道由 3pt 加粗到 5pt（用户反馈「很难拉动」）—— 3pt 细线在
         // PiP 这种小尺寸下几乎点不准，加粗后肉眼可见、手指也容易命中。
         CGFloat trackH = 5.0;
-        CGFloat ty = CGRectGetMaxY(vr) + chin / 2.0 - trackH / 2.0;
+        // v0.41：极简模式进度条画在视频画面内底部（离底边 inset）；外框模式仍在底部黑边里
+        CGFloat ty = gBareMode
+            ? CGRectGetMaxY(vr) - trackH - inset
+            : CGRectGetMaxY(vr) + chin / 2.0 - trackH / 2.0;
         self.trackRect = CGRectMake(CGRectGetMinX(vr) + inset, ty,
                                     vrW - inset * 2.0, trackH);
         self.trackLayer.path =
@@ -1525,7 +1555,16 @@ static NSString *pipTimeText(double sec) {
         self.trackRect = CGRectZero;
         self.trackLayer.path = nil;
     }
-    self.barLayer.hidden = YES;   // 胶囊底衬随按钮一起退场
+    // v0.41：极简模式进度条压在视频画面上，加一条半透明底衬保证浅色画面也看得见；
+    // barLayer 位于 trackLayer 之下，不影响命中。外框模式维持隐藏（按钮已移除）。
+    if (gBareMode && !CGRectIsEmpty(self.trackRect)) {
+        CGRect pad = CGRectInset(self.trackRect, -6.0, -5.0);
+        self.barLayer.path = [UIBezierPath bezierPathWithRoundedRect:pad
+                                                        cornerRadius:CGRectGetHeight(pad) / 2.0].CGPath;
+        self.barLayer.hidden = NO;
+    } else {
+        self.barLayer.hidden = YES;
+    }
     [self pipApplyProgressColors];   // v0.32：外框颜色热更新时同步进度条反色
     [self pipRefreshProgress];
 

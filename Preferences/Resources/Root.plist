@@ -204,6 +204,26 @@
 		</dict>
 		<dict>
 			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>极简模式（无外框）</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>defaults</key>
+			<string>com.zlhkf.pipbar</string>
+			<key>key</key>
+			<string>BareMode</string>
+			<key>label</key>
+			<string>画面内进度条（无外框）</string>
+			<key>default</key>
+			<false/>
+			<key>footnote</key>
+			<string>开启后不画外框与底部黑边，进度条直接画在画中画画面内底部；可拖动 seek、A-B 复读等全部保留。双击还原改到画面中间（左右两侧单击仍是快进/快退，保持即时响应）。关闭则恢复原来的外框样式。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
 			<string>PSSliderCell</string>
 			<key>defaults</key>
 			<string>com.zlhkf.pipbar</string>
