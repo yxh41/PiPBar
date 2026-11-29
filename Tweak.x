@@ -32,7 +32,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <dlfcn.h>
 
-#define PIP_BUILD_TAG @"v0.43-subtitlefade"
+#define PIP_BUILD_TAG @"v0.44-playpause"
 #define PIP_NOTIFY "com.zlhkf.pipbar.reload"
 #define PIP_NOTIFY_S @"com.zlhkf.pipbar.reload"
 
@@ -490,6 +490,8 @@ static BOOL pipBareRestoreZone(CGPoint p, CGRect vr) {
 // v0.38：双击 = 还原全屏。numberOfTapsRequired=2，skipTap 需等它判定失败才起手
 // （这是方案 A 的代价：单击快进退会晚约 0.35s，换来双击不被误判成两次快进退）。
 @property (nonatomic, strong) UITapGestureRecognizer *fullTap;
+// v0.44：顶部单击 = 播放/暂停
+@property (nonatomic, strong) UITapGestureRecognizer *playTap;
 // v0.11：外框矩形（本壳坐标系，含底部黑边）—— 供 pointInside 扩展命中区用
 @property (nonatomic, assign) CGRect hitRect;
 // v0.15：拖动中（此时进度由手指决定，不被心跳覆盖）
@@ -506,6 +508,7 @@ static BOOL pipBareRestoreZone(CGPoint p, CGRect vr) {
 
 @class PIPFrameView;   // 前置声明：下面的文件级静态指针在 @interface 之前，需先告诉编译器类型
 static UIView *pipPickHostView(UIViewController *content);   // 前向声明（layoutSubviews 里复用）
+static BOOL pipSetPlaying(BOOL play);   // v0.44：播放/暂停（pipPlayTap 定义在实现体之前，需前向声明）
 
 // 视频宿主（弱引用）：壳要「包在视频外面」，必须随时知道视频矩形在哪。
 static __weak UIView *gVideoHost = nil;
@@ -516,6 +519,7 @@ static PIPFrameView *gInstalledFrame = nil;   // 当前壳（reload 与 play/pau
 // bar/track/fill/A-B 带整体淡到 0.10，手指一碰画面立即恢复；拖动中永不淡出。
 static double gLastInteractAt = 0;            // 最后一次触摸画面 / 拖动进度条的时间戳
 static BOOL gBarsDimmed = NO;                 // 当前是否处于淡出态（仅状态翻转时才设动画，防每帧重设）
+static double gLastLongPressEndAt = 0;        // v0.44：长按解吸松手时刻，短暂屏蔽顶部单击（防松手误触暂停）
 // 显示链心跳（无卡顿版）：只在「画布局部视频矩形」真变化时才 setNeedsLayout。
 // 拖动时窗口移动、但画布局部几何不变 ⇒ 不重画 ⇒ 不卡；只有 resize/expand 才重画。
 static CADisplayLink *gSyncLink = nil;
@@ -783,6 +787,13 @@ static void pipSwizzlePointInsideOn(Class cls) {
         // 关键：不设这条的话，双击会先被 skipTap 当成两次单击 ⇒「先跳 ±10s 再还原」。
         // 设了之后 skipTap 要等 fullTap 判定失败才起手（约 0.35s 延迟）。
         [self.skipTap requireGestureRecognizerToFail:self.fullTap];
+        // v0.44：顶部单击 = 播放/暂停（极简模式）。必须等 fullTap 判定失败，
+        // 否则顶部双击还原会先被单击当成一次暂停。
+        self.playTap = [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                                action:@selector(pipPlayTap:)];
+        self.playTap.delegate = self;
+        [self.playTap requireGestureRecognizerToFail:self.fullTap];
+        [self addGestureRecognizer:self.playTap];
 
         // v0.16：FreePIP 式长按解吸 + 自由拖动 + 双指缩放
         gFreeLongPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self
@@ -948,6 +959,21 @@ static void pipSwizzlePointInsideOn(Class cls) {
         }
         return YES;
     }
+    if (gr == self.playTap) {
+        // v0.44：仅极简模式、落「顶部 1/3」全宽死区才起手。
+        // 必须避开：进度条热区（已在画面底）、关闭按钮、长按刚松手的 0.6s。
+        if (!gBareMode || gFreeMove) return NO;
+        double nowTs = [[NSDate date] timeIntervalSinceReferenceDate];
+        if (nowTs - gLastLongPressEndAt < 0.6) return NO;
+        CGPoint p = [gr locationInView:self];
+        UIView *host = gVideoHost;
+        if (host == nil) return NO;
+        CGRect vr = [host convertRect:host.bounds toView:self];
+        if (!CGRectContainsPoint(vr, p)) return NO;
+        if (p.y >= CGRectGetMinY(vr) + vr.size.height * 0.33) return NO;  // 顶部 1/3 之外不接管
+        if (!CGRectIsEmpty(self.closeFrame) && CGRectContainsPoint(self.closeFrame, p)) return NO;
+        return YES;
+    }
     if (gr == self.fullTap) {
         // v0.38 双击：进度条归 seek、关闭按钮归 closeTap；其余（外框/黑边）都认。
         CGPoint p = [gr locationInView:self];
@@ -1019,6 +1045,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
     [gInstalledFrame setNeedsLayout];
     PIPLog(@"free-move %@（长按切换；%@）", gFreeMove ? @"开：可自由拖动/双指缩放" : @"关：交回系统吸附",
            gFreeMove ? @"再长按恢复吸附" : @"长按可随时解除吸附");
+    // v0.44：长按结束时刻 —— playTap 据此在 0.6s 内拒绝起手，避免松开手指时的
+    // 尾部 tap 被误判成顶部单击（暂停）。
+    gLastLongPressEndAt = [[NSDate date] timeIntervalSinceReferenceDate];
 }
 
 // v0.23：关闭按钮动作。自由态下原生控制条被壳挡住点不到，故这里直接关掉 PiP。
@@ -1042,6 +1071,23 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
     [self pipCloseAction:nil];
 }
 
+// v0.44：顶部单击 = 播放/暂停。读当前 gPlaying 取反后发 Pegasus 命令；
+// 立即本地更新 gPlaying，避免等 MR 回调期间连点多次状态错乱。
+- (void)pipPlayTap:(UITapGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateEnded) return;
+    BOOL wantPlay = !gPlaying;
+    BOOL ok = pipSetPlaying(wantPlay);
+    if (ok) {
+        gPlaying = wantPlay;
+        // 播放时钟同步：暂停时冻结外推基准，恢复时重置锚点，避免进度条空走/回跳
+        double tNow = [[NSDate date] timeIntervalSinceReferenceDate];
+        gMRUpdatedAt = tNow;
+        PIPLog(@"play/pause tap (top zone) -> %@ ok=%d", wantPlay ? @"PLAY" : @"PAUSE", ok);
+    } else {
+        PIPLog(@"play/pause tap (top zone) failed: commandForSetPlaying: unavailable");
+    }
+}
+
 // v0.28：发一条 Pegasus 命令（PGCommand 的类方法工厂 + 交给 PiP VC 的 handleCommand:）。
 // 真机 PGCMD-META dump 里有 **commandForCancelPIP** —— 这正是 Pegasus 自己的「关闭画中画」，
 // 比 v0.27 用 MediaRemote kMRStop（停播放）更贴合语义。全程判空，缺任一环节返回 NO。
@@ -1054,6 +1100,25 @@ static BOOL pipSendPegasusCommand(NSString *name) {
     if (vc == nil || ![vc respondsToSelector:@selector(handleCommand:)]) return NO;
     id (*mk)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
     id cmd = mk(pg, s);
+    if (cmd == nil) return NO;
+    void (*hc)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
+    hc(vc, @selector(handleCommand:), cmd);
+    return YES;
+}
+
+// v0.44：播放/暂停 —— Pegasus PGCommand +commandForSetPlaying:(BOOL)，带参版本。
+// 走系统 Pegasus 通道，与 cancel/restore 同源、不依赖 App 注册命令 ⇒ list=0 也有效。
+// PGCMD-META dump 已确认 commandForSetPlaying: 存在。全程判空，缺环节返回 NO。
+static BOOL pipSetPlaying(BOOL play) {
+    Class pg = objc_getClass("PGCommand");
+    if (pg == nil) return NO;
+    SEL factory = NSSelectorFromString(@"commandForSetPlaying:");
+    if (![pg respondsToSelector:factory]) return NO;
+    id vc = gPegasusVC;
+    if (vc == nil || ![vc respondsToSelector:@selector(handleCommand:)]) return NO;
+    // commandForSetPlaying:(BOOL) —— objc_msgSend 用 BOOL 参数签名
+    id (*mk)(id, SEL, BOOL) = (id (*)(id, SEL, BOOL))objc_msgSend;
+    id cmd = mk(pg, factory, play);
     if (cmd == nil) return NO;
     void (*hc)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
     hc(vc, @selector(handleCommand:), cmd);
