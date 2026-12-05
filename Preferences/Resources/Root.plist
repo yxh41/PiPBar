@@ -68,7 +68,7 @@
 			<key>key</key>
 			<string>FreeMove</string>
 			<key>label</key>
-			<string>长按解除吸附</string>
+			<string>允许长按解除吸附</string>
 			<key>default</key>
 			<true/>
 			<key>footnote</key>

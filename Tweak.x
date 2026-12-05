@@ -1,4 +1,15 @@
 // PiPBar — 画中画增强（外框 + 底部控制条）
+//
+// v0.45（审查修复批）：
+//   * 画中画关闭后 CADisplayLink 心跳 + MediaRemote 1s 轮询永不停止 → 壳 didMoveToWindow 暂停/恢复
+//   * 每次新画中画重置会话全局量（进度时钟/A-B/自由态/播放列表判据…），不再沿用上一个视频
+//   * 进度条：gSeekBusy 拖动一帧后就被清（宽限期是旧值）→ 拖动中不清；拖出热区松手状态卡死 → 只在 Began 判热区；
+//     seekTap 从未生效（tap 只有 Ended）→ 独立 handler；松手时 cur 读成拖动目标 ⇒ 后退 seek 分支从未走到 → 先清 seeking
+//   * 「长按解除吸附」= 是否允许长按（不再是当前状态）；重新吸附复位 transform；放大后拖动跟手；进度条长按不再同时解吸
+//   * 关「启用」后不再拦系统拖动/竖滑切集；A-B 跳回走 pipSeekByInterval（后退走 skipByInterval）
+//   * Pegasus 有新鲜 elapsed 时不再拿陈旧 MR elapsed 喂播放时钟；极简模式显示 ✕ 关闭
+//   * pointInside swizzle：类型编码取原方法、继承分支取父类实现、窗口类白名单；宿主重扫限次
+//   * 日志异步串行队列 + 缓存 formatter；STATE 只在 rate 变化时打；偏好一次读完
 // 目标环境：iPhone 12 Pro / iOS 16.4.1 / roothide / arm64e
 // 作用进程：SpringBoard（系统画中画的宿主）
 //
@@ -32,7 +43,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <dlfcn.h>
 
-#define PIP_BUILD_TAG @"v0.44-playpause"
+#define PIP_BUILD_TAG @"v0.45-fixes"
 #define PIP_NOTIFY "com.zlhkf.pipbar.reload"
 #define PIP_NOTIFY_S @"com.zlhkf.pipbar.reload"
 
@@ -45,7 +56,7 @@ static CGFloat gFrameW = 8.0;     // 顶/左右边框宽（用户反馈 12 太�
 static CGFloat gBarH = 40.0;      // 底部控制条高
 static BOOL gExtendHit = YES;        // 扩展命中区：让壳外/底部黑边也能接收触摸（按钮放黑边的前提）
 static BOOL gShowBarProgress = YES;  // 显示底部可拖动进度条
-static BOOL gFreePending = NO;       // FreeMove 偏好暂存（gFreeMove 声明在后面）
+static BOOL gFreeMoveAllowed = YES;  // v0.45：FreeMove 偏好 = 是否允许长按解除吸附（不再是「当前是否自由态」）
 static NSInteger gFrameColor = 1;     // 外框颜色：0 白 / 1 黑 / 2 主题青
 static CGFloat gFrameOpacity = 0.55;  // 外框不透明度（plist 存百分数，读时 /100）
 static double gSkipSeconds = 10.0;    // 左右快进退步长（秒）
@@ -68,12 +79,15 @@ static BOOL gBareMode = NO;          // 默认关：保持原外框模式；开�
 #define PIP_GLOBAL_PLIST "/var/mobile/Library/Preferences/com.zlhkf.pipbar.plist"
 #define PIP_GLOBAL_PLIST_OLD "/var/mobile/Library/Preferences/com.yxh41.pipbar.plist"
 
+// v0.45：pipReadPrefs 期间整个 plist 只读一次（旧代码每个 key 读一遍文件，约 18 次）
+static NSDictionary *gPrefSnapshot = nil;
 static id pipPref(NSString *key) {
-    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:@PIP_GLOBAL_PLIST];
+    NSDictionary *d = gPrefSnapshot ?: [NSDictionary dictionaryWithContentsOfFile:@PIP_GLOBAL_PLIST];
     return d[key];
 }
 
 static void pipReadPrefs(void) {
+    gPrefSnapshot = [NSDictionary dictionaryWithContentsOfFile:@PIP_GLOBAL_PLIST] ?: @{};
     id v;
     if ((v = pipPref(@"Enabled")) != nil) gEnabled = [v boolValue];
     if ((v = pipPref(@"ShowFrame")) != nil) gShowFrame = [v boolValue];
@@ -82,7 +96,7 @@ static void pipReadPrefs(void) {
     if ((v = pipPref(@"ExtendHit")) != nil) gExtendHit = [v boolValue];
     if ((v = pipPref(@"ShowProgress")) != nil) gShowBarProgress = [v boolValue];
     // gFreeMove 声明在后面（与 FreePIP 手势实现放在一起），故在 pipApplyFrameState 前补读
-    if ((v = pipPref(@"FreeMove")) != nil) gFreePending = [v boolValue];
+    if ((v = pipPref(@"FreeMove")) != nil) gFreeMoveAllowed = [v boolValue];
     if ((v = pipPref(@"FrameWidth")) != nil) {
         CGFloat f = [v floatValue];
         // v0.18：下限由 2 放宽到 0（0 = 不显示顶/左右边框）。
@@ -111,35 +125,53 @@ static void pipReadPrefs(void) {
         double o = [v doubleValue] / 100.0;   // plist 存百分数
         if (o >= 0.1 && o <= 1.0) gFrameOpacity = o;
     }
+    gPrefSnapshot = nil;
 }
 
 // —— 日志：v0.37h 起「文件日志」升级为**日志总开关**，同时管 syslog 与文件 ——
 // 旧行为：syslog(NSLog) 恒开、只有文件写受 gFileLog 拦 ⇒ 用户把开关关了 syslog 仍在刷，
 // 表现就是「日志开关关不掉」。现在 PIPLog 整体被 gFileLog 拦，关掉即彻底静默。
+// v0.45：日志落盘移到串行队列异步执行（旧代码在 SpringBoard 主线程每行同步 stat + 新建
+// NSDateFormatter + open/seek/write/close）。时间戳在调用线程取，保证顺序与时刻准确。
+static dispatch_queue_t pipLogQueue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("com.zlhkf.pipbar.log", DISPATCH_QUEUE_SERIAL); });
+    return q;
+}
 static void pipFileWrite(NSString *line) {
-    if (!gFileLog) return;
-    @try {
-        NSString *dir = @"/var/mobile/Library/Logs";
-        NSString *path = [dir stringByAppendingPathComponent:@"PiPBar.log"];
-        NSFileManager *fm = NSFileManager.defaultManager;
-        NSDictionary *attr = [fm attributesOfItemAtPath:path error:nil];
-        if (attr != nil && [attr fileSize] > 256 * 1024) {
-            [fm removeItemAtPath:path error:nil];   // 超限即截断（从头记），不做轮转，够用
-        }
-        if (![fm fileExistsAtPath:dir]) [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-        NSDateFormatter *df = [[NSDateFormatter alloc] init];
-        df.dateFormat = @"yyyy-MM-dd HH:mm:ss";
-        NSString *out = [NSString stringWithFormat:@"%@ %@\n",
-                         [df stringFromDate:[NSDate date]], line];
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-        if (fh == nil) {
-            [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        } else {
+    if (!gFileLog || line == nil) return;
+    NSDate *when = [NSDate date];
+    dispatch_async(pipLogQueue(), ^{
+        @try {
+            static NSDateFormatter *df;
+            static NSFileHandle *fh;
+            static unsigned writes = 0;
+            NSString *dir = @"/var/mobile/Library/Logs";
+            NSString *path = [dir stringByAppendingPathComponent:@"PiPBar.log"];
+            NSFileManager *fm = NSFileManager.defaultManager;
+            if (df == nil) {
+                df = [[NSDateFormatter alloc] init];
+                df.dateFormat = @"yyyy-MM-dd HH:mm:ss";
+            }
+            // 每 64 行查一次大小；超 256KB 截断（从头记）
+            if ((writes++ % 64) == 0) {
+                NSDictionary *attr = [fm attributesOfItemAtPath:path error:nil];
+                if (attr != nil && [attr fileSize] > 256 * 1024) {
+                    [fh closeFile]; fh = nil;
+                    [fm removeItemAtPath:path error:nil];
+                }
+            }
+            if (fh == nil) {
+                if (![fm fileExistsAtPath:dir]) [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+                if (![fm fileExistsAtPath:path]) [fm createFileAtPath:path contents:nil attributes:nil];
+                fh = [NSFileHandle fileHandleForWritingAtPath:path];
+            }
+            NSString *out = [NSString stringWithFormat:@"%@ %@\n", [df stringFromDate:when], line];
             [fh seekToEndOfFile];
             [fh writeData:[out dataUsingEncoding:NSUTF8StringEncoding]];
-            [fh closeFile];
-        }
-    } @catch (NSException *e) { /* 文件日志失败不影响主流程 */ }
+        } @catch (NSException *e) { /* 文件日志失败不影响主流程 */ }
+    });
 }
 
 // 常规日志：受「日志总开关(FileLog)」控制，关掉后 syslog 与文件都不再产出。
@@ -215,7 +247,6 @@ static void (*gMRGetNowPlayingInfo)(dispatch_queue_t, void (^)(CFDictionaryRef))
 static void (*gMRKeepAlive)(void) = NULL;
 static void (*gMRGetAppPID)(dispatch_queue_t, void (^)(int)) = NULL;
 static void (*gMRSetElapsedTime)(double) = NULL;   // ★ 拖动进度条：官方 seek 接口
-static BOOL (*gMRGetPlaybackSpeed)(void) = NULL;
 
 // 能力判据
 static BOOL gMRIsMusicApp = NO;      // kMRMediaRemoteNowPlayingInfoIsMusicApp
@@ -245,6 +276,9 @@ static double gSeekSettleUntil = 0;
 // 只要 MR 回报的 elapsed 还没追上该目标，就抑制「对称回拉」、保留本地目标位（避免被陈旧 MR 值拉回）。
 // 一旦 MR 上报 ≥ 该值（App 真跳过去了）即清零，恢复正常对齐。声明须先于 pipAdoptElapsed。
 static double gSeekHoldEla = -1;
+// v0.45：Pegasus 最近一次给出 elapsed 的墙上时间。Pegasus 新鲜（3s 内）时，MR 的 elapsed
+// 不再喂播放时钟 —— 两个源共用 gMRLastRawEla 算推进速度会来回跳，误判 advancing / 回退毛刺。
+static double gPegasusElaAt = 0;
 
 // v0.29：进度条统一时间源 —— 以「播放时钟」（wall-clock × rate 累加）为准，
 // MediaRemote/Pegasus 的 elapsed 只用于：① 首次锚定 ② 真循环（接近片尾且回到片头）
@@ -341,12 +375,11 @@ static void pipEnsureMediaRemote(void) {
     gMRGetAppPID = (void (*)(dispatch_queue_t, void (^)(int)))dlsym(gMRLib, "MRMediaRemoteGetNowPlayingApplicationPID");
     // v0.15：拖动进度条所需的两个符号（★ 官方 seek 接口，能真正定位播放位置）
     gMRSetElapsedTime = (void (*)(double))dlsym(gMRLib, "MRMediaRemoteSetElapsedTime");
-    gMRGetPlaybackSpeed = (BOOL (*)(void))dlsym(gMRLib, "MRMediaRemoteGetNowPlayingApplicationPlaybackState");
     PIPLog(@"MR loaded: send=%p getInfo=%p keepAlive=%p getPID=%p\n"
-           "        seek(setElapsedTime)=%p getPlaybackState=%p（keepAlive=0x0 属 iOS 16 正常）",
+           "        seek(setElapsedTime)=%p（keepAlive=0x0 属 iOS 16 正常）",
            (void *)gMRSendCommand, (void *)gMRGetNowPlayingInfo,
            (void *)gMRKeepAlive, (void *)gMRGetAppPID,
-           (void *)gMRSetElapsedTime, (void *)gMRGetPlaybackSpeed);
+           (void *)gMRSetElapsedTime);
 }
 
 // 拉一次 NowPlaying 信息（异步；只取需要的几个标量，不持有 CFDictionary ⇒ 无所有权坑）
@@ -392,7 +425,7 @@ static void pipMRRefresh(void) {
             if (!gSeekBusy) {           // 用户正在拖进度条 ⇒ 不覆盖，避免回跳
                 double tNow = [[NSDate date] timeIntervalSinceReferenceDate];
                 // v0.29：进度统一走「播放时钟」，MR elapsed 只做锚定/循环/追平，不直接覆盖
-                pipAdoptElapsed(ela, dur, rate, tNow);
+                if (tNow - gPegasusElaAt > 3.0) pipAdoptElapsed(ela, dur, rate, tNow);
                 // v0.26：宽限期过后的第一次上报 = 校验 seek 是否真的生效（差值为 0 附近才算成功）
                 if (gSeekTargetSec > 0.0) {
                     PIPLog(@"seek 校验：目标 %.2fs，App 实报 %.2fs（差 %+.2fs）",
@@ -509,6 +542,9 @@ static BOOL pipBareRestoreZone(CGPoint p, CGRect vr) {
 @class PIPFrameView;   // 前置声明：下面的文件级静态指针在 @interface 之前，需先告诉编译器类型
 static UIView *pipPickHostView(UIViewController *content);   // 前向声明（layoutSubviews 里复用）
 static BOOL pipSetPlaying(BOOL play);   // v0.44：播放/暂停（pipPlayTap 定义在实现体之前，需前向声明）
+static void pipResetSessionState(void);  // v0.45：每次新画中画会话重置全局量（定义在 Hooks 之前）
+static void pipSyncLinkSetActive(BOOL on);  // v0.45：心跳暂停/恢复（定义在 PIPSyncSink 之后）
+static void pipStopPiP(void);            // 关闭画中画（pipCloseAction 先于定义使用）
 
 // 视频宿主（弱引用）：壳要「包在视频外面」，必须随时知道视频矩形在哪。
 static __weak UIView *gVideoHost = nil;
@@ -537,6 +573,8 @@ static BOOL gPickQuiet = NO;
 #define PIP_PICK_LOG(fmt, ...) do { if (!gPickQuiet) PIPLog(fmt, ##__VA_ARGS__); } while (0)
 static int gTickN = 0;   // 真宿主未找到时的重扫节流计数（每 5 帧 ≈ 12Hz）
 static int gBareDiagN = 0;  // v0.41b：极简模式诊断日志节流
+static int gPickTries = 0;  // v0.45：真宿主重扫次数（上限后放弃，避免换系统版本后 12Hz 永久扫描）
+#define PIP_PICK_MAX_TRIES 60   // ≈5s @12Hz
 
 // v0.16：FreePIP 式长按解吸 —— 系统 PiP 用 NSLayoutConstraint 把窗口钉在屏幕边缘，
 // 拖动时会被"吸"回边缘。FreePIP（sohsatoh，GPL-3，此处仅参考机制、代码独立实现）
@@ -565,6 +603,10 @@ static BOOL pipSystemPanHitHotZone(UIPanGestureRecognizer *sender) {
 }
 
 static BOOL pipShouldBlockSystemPan(UIPanGestureRecognizer *sender) {
+    // v0.45：关了「启用」/ 壳已隐藏或离开窗口时绝不拦系统拖动 —— 旧代码在自由态下关「启用」
+    // 会让 gFreeMove 仍为 YES、壳却隐藏（长按不到）⇒ 窗口彻底拖不动。
+    PIPFrameView *cv = gInstalledFrame;
+    if (!gEnabled || cv == nil || cv.hidden || cv.window == nil) return NO;
     if (gSeekBusy) return YES;   // 正在拖进度条 ⇒ 绝不能让系统拖窗口
     if (gFreeMove) return YES;   // 自由态由我们自己的 pan 负责
     if (gEpisodeActive) return YES;  // v0.37d：已判为竖向切集手势，别再让窗口跟着跑
@@ -600,14 +642,31 @@ static UIView *pipFreeTransformTarget(void) {
     return c != nil ? c.view : nil;
 }
 
-// 消费暂存的 FreeMove 偏好（必须在 gFreeMove 声明之后调用）
+// v0.45：退出自由态的唯一入口 —— 旧代码切回吸附 / 点 ✕ 时从不复位 transform，
+// 回到吸附态后窗口仍偏移、缩放着，与系统约束算出的位置对不上。
+static void pipExitFreeMove(BOOL animated) {
+    BOOL was = gFreeMove;
+    gFreeMove = NO;
+    if (gFreePan != nil) gFreePan.enabled = NO;
+    if (gFreePinch != nil) gFreePinch.enabled = NO;
+    UIView *target = pipFreeTransformTarget();
+    if (target != nil && !CGAffineTransformIsIdentity(target.transform)) {
+        if (animated) {
+            [UIView animateWithDuration:0.22 animations:^{ target.transform = CGAffineTransformIdentity; }];
+        } else {
+            target.transform = CGAffineTransformIdentity;
+        }
+    }
+    if (gInstalledFrame != nil) {
+        [gInstalledFrame pipLayoutCloseButton];
+        [gInstalledFrame setNeedsLayout];
+    }
+    if (was) PIPLog(@"free-move off (transform reset)");
+}
+
+// v0.45：FreeMove 偏好 = 「允许长按解除吸附」。关掉（或关「启用」）时若正处于自由态，立即退出。
 static void pipApplyFreeMovePref(void) {
-    if (gFreeMove == gFreePending) return;
-    gFreeMove = gFreePending;
-    if (gFreePan != nil) gFreePan.enabled = gFreeMove;
-    if (gFreePinch != nil) gFreePinch.enabled = gFreeMove;
-    if (gInstalledFrame != nil) [gInstalledFrame pipLayoutCloseButton];   // v0.26：图层显隐随 gFreeMove
-    PIPLog(@"free-move %@（来自设置）", gFreeMove ? @"开" : @"关");
+    if (gFreeMove && (!gFreeMoveAllowed || !gEnabled)) pipExitFreeMove(YES);
 }
 
 // —— 命中区扩展（v0.11）——
@@ -632,11 +691,13 @@ static BOOL pipHitInsideFrame(id self, CGPoint point) {
     return CGRectContainsPoint(hr, point);
 }
 
-// 取该对象应走的原实现（按类精确匹配，继承来的用 UIView 的）
+// 取该对象应走的原实现。v0.45：沿 isa 链向上找最近的已 swizzle 类 —— 旧代码按
+// object_getClass 精确匹配，子类 / KVO 动态子类都会落空并错误地回落到 UIView 实现。
 static BOOL (*pipOrigForObject(id obj))(id, SEL, CGPoint, UIEvent *) {
-    Class c = object_getClass(obj);
-    for (int i = 0; i < gHitSwizzleCount; i++) {
-        if (gHitSwizzled[i] == c && gHitOrig[i] != NULL) return gHitOrig[i];
+    for (Class c = object_getClass(obj); c != Nil; c = class_getSuperclass(c)) {
+        for (int i = 0; i < gHitSwizzleCount; i++) {
+            if (gHitSwizzled[i] == c && gHitOrig[i] != NULL) return gHitOrig[i];
+        }
     }
     return pipOrigPointInside;
 }
@@ -659,7 +720,10 @@ static void pipSwizzlePointInsideOn(Class cls) {
     if (gHitSwizzleCount >= 4) return;
 
     SEL sel = @selector(pointInside:withEvent:);
-    const char *types = "c@:@?";   // BOOL (self, _cmd, CGPoint, UIEvent*)
+    // v0.45：类型编码取原方法自己的（旧代码硬写 "c@:@?"，与 CGPoint 参数对不上）
+    Method inherited = class_getInstanceMethod(cls, sel);
+    if (inherited == NULL) return;
+    const char *types = method_getTypeEncoding(inherited);
     BOOL own = NO;
     unsigned int n = 0;
     Method *ms = class_copyMethodList(cls, &n);
@@ -673,11 +737,39 @@ static void pipSwizzlePointInsideOn(Class cls) {
         gHitOrig[gHitSwizzleCount] = (BOOL (*)(id, SEL, CGPoint, UIEvent *))method_getImplementation(m);
         method_setImplementation(m, (IMP)pipPIPPointInside);
     } else {
+        // v0.45：继承分支记下【父类当前的】实现（可能是 UIWindow 等自己的重写），而不是一律 UIView 的。
+        // 若父类已被我们 swizzle 过，取它记录的原实现，避免递归回到自己。
+        IMP superImp = class_getMethodImplementation(class_getSuperclass(cls), sel);
+        BOOL (*orig)(id, SEL, CGPoint, UIEvent *) = (BOOL (*)(id, SEL, CGPoint, UIEvent *))superImp;
+        if (superImp == (IMP)pipPIPPointInside) {
+            orig = NULL;
+            for (Class c = class_getSuperclass(cls); c != Nil && orig == NULL; c = class_getSuperclass(c)) {
+                for (int i = 0; i < gHitSwizzleCount; i++) {
+                    if (gHitSwizzled[i] == c && gHitOrig[i] != NULL) { orig = gHitOrig[i]; break; }
+                }
+            }
+            if (orig == NULL) orig = pipOrigPointInside;
+        }
         class_addMethod(cls, sel, (IMP)pipPIPPointInside, types);
-        gHitOrig[gHitSwizzleCount] = NULL;   // 走 pipOrigPointInside（UIView 原实现）
+        gHitOrig[gHitSwizzleCount] = orig;
     }
     gHitSwizzled[gHitSwizzleCount++] = cls;
     PIPLog(@"hit swizzle: %@（自身实现=%d）", NSStringFromClass(cls), own);
+}
+
+// v0.45：窗口类白名单 —— 只给 PiP 自己的窗口类加 swizzle（真机为 PGHostedWindow）。
+// 若窗口是 SpringBoard 共用类，class 级 swizzle 会让所有窗口的每次 hitTest 都多走一趟。
+static void pipSwizzleWindowClass(Class wc) {
+    if (wc == Nil) return;
+    NSString *n = NSStringFromClass(wc);
+    BOOL ok = [n hasPrefix:@"PG"] || [n rangeOfString:@"PIP" options:NSCaseInsensitiveSearch].location != NSNotFound
+           || [n rangeOfString:@"PictureInPicture"].location != NSNotFound;
+    if (!ok) {
+        static BOOL logged = NO;
+        if (!logged) { logged = YES; PIPLog(@"hit swizzle skipped for window class %@ (not PiP-specific)", n); }
+        return;
+    }
+    pipSwizzlePointInsideOn(wc);
 }
 
 // 造型对齐参考图（安卓 PiP 同款）：黑色圆角「手机壳」**套在视频外面**——
@@ -764,8 +856,9 @@ static void pipSwizzlePointInsideOn(Class cls) {
         // 拖动 / 点按手势（挂在壳上，靠 trackRect 判定是否落在进度条上）
         self.seekPan = [[UIPanGestureRecognizer alloc] initWithTarget:self
                                                                 action:@selector(pipSeekGesture:)];
+        // v0.45：tap 只会以 Ended 回调一次，旧代码共用 pipSeekGesture:（要求 seeking==YES）⇒ 点按从未生效
         self.seekTap = [[UITapGestureRecognizer alloc] initWithTarget:self
-                                                                action:@selector(pipSeekGesture:)];
+                                                                action:@selector(pipSeekTap:)];
         // v0.18：进度条手势优先级高于自由拖动 —— 自由态下整块视频都命中本壳，
         // 两个 pan 会互相抢（用户反馈「解除吸附后进度条就拖不动」）。
         // delegate 放行 seekPan、拦下 gFreePan，即可两者共存。
@@ -843,6 +936,25 @@ static void pipSwizzlePointInsideOn(Class cls) {
 }
 
 
+
+// v0.45：心跳随壳进出窗口暂停/恢复。旧代码第一次开 PiP 后 CADisplayLink 与 MediaRemote
+// 1s 轮询永不停止，SpringBoard 常驻 60Hz 空转。重新进窗口（同一容器被复用）时重置会话状态。
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self != gInstalledFrame) return;
+    if (self.window == nil) {
+        if (gFreeMove) pipExitFreeMove(NO);
+        gSeekBusy = NO; self.seeking = NO;
+        gEpisodeActive = NO;
+        pipSyncLinkSetActive(NO);
+        PIPLog(@"frame left window -> heartbeat paused");
+    } else {
+        pipResetSessionState();
+        pipSyncLinkSetActive(YES);
+        [self setNeedsLayout];
+        PIPLog(@"frame entered window -> session reset, heartbeat resumed");
+    }
+}
 
 // 整层透明铺在容器上：只有摸到按钮/进度条才接管，其余穿透（保住 PiP 原生拖动/单击/双击手势）
 // v0.16 自由摆放态例外：此时壳必须接收视频区的拖动/长按/双指，否则无法移动窗口。
@@ -923,10 +1035,16 @@ static void pipSwizzlePointInsideOn(Class cls) {
 // 结果长按解吸后窗口谁都拖不动（真机日志 system pan blocked 刷屏数百行）。
 // 新规则：进度条热区内归进度条，热区外归自由拖动，互不侵占。
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gr {
-    if (gr == gFreeLongPress) return YES;
-    // v0.26：关闭按钮的 tap —— 只认「自由态 + 落在按钮命中区内」
+    if (gr == gFreeLongPress) {
+        // v0.45：开关关闭 / 停用时不起手；进度条热区内让给 A-B 长按（旧代码两者会同时触发）
+        if (!gFreeMoveAllowed || !gEnabled) return NO;
+        if (CGRectGetWidth(self.trackRect) > 1.0
+            && CGRectContainsPoint([self pipTrackHotRect], [gr locationInView:self])) return NO;
+        return YES;
+    }
+    // v0.26：关闭按钮的 tap —— 只认「自由态（v0.45：或极简模式）+ 落在按钮命中区内」
     if (gr == self.closeTap) {
-        if (!gFreeMove || CGRectIsEmpty(self.closeFrame)) return NO;
+        if (!(gFreeMove || gBareMode) || CGRectIsEmpty(self.closeFrame)) return NO;
         return CGRectContainsPoint(self.closeFrame, [gr locationInView:self]);
     }
     if (gr == self.seekPan || gr == self.seekTap) {
@@ -944,7 +1062,7 @@ static void pipSwizzlePointInsideOn(Class cls) {
             CGRect hot = [self pipTrackHotRect];
             if (CGRectContainsPoint(hot, p)) return NO;
         }
-        if (gFreeMove && !CGRectIsEmpty(self.closeFrame)
+        if ((gFreeMove || gBareMode) && !CGRectIsEmpty(self.closeFrame)
             && CGRectContainsPoint(self.closeFrame, p)) return NO;
         // v0.32：中间死区（交给系统原生控制）不让本手势起手，避免吞掉系统自带控制条的点击
         // v0.38：外框/黑边现在也命中本壳（给双击用）⇒ 必须限定落在视频主体内，
@@ -981,7 +1099,7 @@ static void pipSwizzlePointInsideOn(Class cls) {
             CGRect hot = [self pipTrackHotRect];
             if (CGRectContainsPoint(hot, p)) return NO;
         }
-        if (gFreeMove && !CGRectIsEmpty(self.closeFrame)
+        if ((gFreeMove || gBareMode) && !CGRectIsEmpty(self.closeFrame)
             && CGRectContainsPoint(self.closeFrame, p)) return NO;
         UIView *host = gVideoHost;
         CGRect vr = (host != nil) ? [host convertRect:host.bounds toView:self] : CGRectZero;
@@ -1029,9 +1147,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
 // 长按视频区：切换「系统吸附」↔「自由摆放」
 - (void)pipToggleFree:(UILongPressGestureRecognizer *)gr {
     if (gr.state != UIGestureRecognizerStateBegan) return;
-    gFreeMove = !gFreeMove;
-    gFreePan.enabled = gFreeMove;
-    gFreePinch.enabled = gFreeMove;
+    if (!gFreeMoveAllowed || !gEnabled) return;
+    if (gFreeMove) {
+        pipExitFreeMove(YES);   // v0.45：回到吸附时复位 transform
+    } else {
+        gFreeMove = YES;
+        gFreePan.enabled = YES;
+        gFreePinch.enabled = YES;
+    }
     [self pipLayoutCloseButton];   // v0.26：图层显隐 + 定位（内部按 gFreeMove 决定）
     [self.closeBgLayer setNeedsDisplay];
     [self.closeXLayer setNeedsDisplay];
@@ -1053,19 +1176,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
 // v0.23：关闭按钮动作。自由态下原生控制条被壳挡住点不到，故这里直接关掉 PiP。
 - (void)pipCloseAction:(id)sender {
     // 先退出自由态（顺手把原生控制条释放出来，万一 PiP 没关成功还能手动关）
-    gFreeMove = NO;
-    if (gFreePan != nil) gFreePan.enabled = NO;
-    if (gFreePinch != nil) gFreePinch.enabled = NO;
-    self.closeBgLayer.hidden = YES;    // v0.26：按钮改图层
-    self.closeXLayer.hidden = YES;
-    [self setNeedsLayout];
+    pipExitFreeMove(NO);   // v0.45：统一出口（含 transform 复位 + 按钮显隐）
     PIPLog(@"close button tapped → 关闭画中画");
     pipStopPiP();
 }
 
 // v0.26：关闭按钮的 tap 手势（UIButton 移除后改由手势承接点按）
 - (void)pipCloseTap:(UITapGestureRecognizer *)gr {
-    if (!gFreeMove) return;
+    if (!(gFreeMove || gBareMode)) return;
     if (CGRectIsEmpty(self.closeFrame)) return;
     if (!CGRectContainsPoint(self.closeFrame, [gr locationInView:self])) return;
     [self pipCloseAction:nil];
@@ -1192,7 +1310,9 @@ static void pipStopPiP(void) {
     if (!gFreeMove || target == nil) return;
     CGPoint t = [gr translationInView:target.superview];
     [gr setTranslation:CGPointZero inView:target.superview];
-    target.transform = CGAffineTransformTranslate(target.transform, t.x, t.y);
+    // v0.45：平移在父坐标系里叠加（左乘）。旧的 CGAffineTransformTranslate 在已缩放坐标系里平移，
+    // 放大 2.5x 时窗口移动速度是手指的 2.5 倍。
+    target.transform = CGAffineTransformConcat(target.transform, CGAffineTransformMakeTranslation(t.x, t.y));
 }
 
 // 自由态缩放：以 PiP content view 自身中心缩放（clamp 0.5x ~ 2.5x，避免缩到看不见）
@@ -1243,11 +1363,13 @@ static NSString *pipTimeText(double sec) {
 - (void)pipRefreshProgress {
     // 松手宽限：gSeekBusy 在宽限期内保持 YES，心跳不会用「旧上报进度」覆盖用户刚拖到的位置
     // （避免「松手瞬间被旧进度拽回」——尤其在 App 对后退 seek 响应慢/不响应时最明显）。
-    if (gSeekBusy && [[NSDate date] timeIntervalSinceReferenceDate] > gSeekGraceUntil) {
+    // v0.45：拖动中（seeking）绝不清 —— 旧代码 Began 时 gSeekGraceUntil 还是上次松手的旧值，
+    // 下一帧 gSeekBusy 就被清掉，系统 pan 的保护只剩热区判定，手指一出热区窗口就跟着跑。
+    if (gSeekBusy && !self.seeking && [[NSDate date] timeIntervalSinceReferenceDate] > gSeekGraceUntil) {
         gSeekBusy = NO;
     }
     // v0.23：关闭按钮位置每帧跟随视频矩形（不依赖 layoutSubviews 时机，确保解除吸附立即出现）
-    if (gFreeMove) [self pipLayoutCloseButton];   // v0.26：自由态每帧跟随（图层版）
+    if (gFreeMove || gBareMode) [self pipLayoutCloseButton];   // v0.26：自由态每帧跟随（v0.45：极简模式也有 ✕）
     BOOL haveDur = (gMRDuration > 1.0);
     // ⚠️ v0.15 真机修复：首帧 layoutSubviews 时 gMRDuration 还是 0 ⇒ trackRect 被置零；
     // 之后 MediaRemote 探到时长（dur=23.3）也不再触发布局 ⇒ 进度条永远不显示。
@@ -1297,6 +1419,8 @@ static NSString *pipTimeText(double sec) {
             self.trackLayer.opacity = a;
             self.fillLayer.opacity = a;
             self.abBandLayer.opacity = a;
+            self.closeBgLayer.opacity = a;
+            self.closeXLayer.opacity = a;
             [CATransaction commit];
         }
     } else if (gBarsDimmed) {
@@ -1306,6 +1430,8 @@ static NSString *pipTimeText(double sec) {
         self.trackLayer.opacity = 1.0;
         self.fillLayer.opacity = 1.0;
         self.abBandLayer.opacity = 1.0;
+        self.closeBgLayer.opacity = 1.0;
+        self.closeXLayer.opacity = 1.0;
     }
     BOOL show = haveDur && !gExpandedUI && gEnabled && gShowBarProgress;
     self.trackLayer.hidden = !show;
@@ -1325,11 +1451,10 @@ static NSString *pipTimeText(double sec) {
         double cnow = [self pipCurrentSeconds];
         if (cnow >= gABEnd - 0.05) {
             double target = gABStart;
-            if (gMRSetElapsedTime != NULL) gMRSetElapsedTime(target);
-            gMRElapsed = target;
-            gMRUpdatedAt = [[NSDate date] timeIntervalSinceReferenceDate];
-            gSeekSettleUntil = gMRUpdatedAt + 1.0;
-            gSeekHoldEla = target;
+            // v0.45：往回跳走 pipSeekByInterval（后退 = Pegasus skipByInterval）。旧代码用
+            // SetElapsedTime，而部分 App 不响应往回的 SetElapsedTime ⇒ 循环不生效、进度条却显示已回到 A。
+            // pipSeekByInterval 内部同样会本地校准 + 开 seek 宽限 / hold。
+            [self pipSeekByInterval:(target - cnow)];
             // v0.42：A-B 跳回不是用户 seek —— 清掉上一次手动拖动的陈旧目标，
             // 避免随后 MR 上报的 seek 校验拿旧值误报 +2.20s 假偏差。
             gSeekTargetSec = 0.0;
@@ -1412,74 +1537,94 @@ static NSString *pipTimeText(double sec) {
     }
 }
 
-// 拖动/点按 → 计算目标秒数 → 拖动中实时显示，松手才真正 seek
-- (void)pipSeekGesture:(UIGestureRecognizer *)gr {
+// x 坐标 → 目标秒数（夹在轨道范围内）
+- (double)pipSecondsForX:(CGFloat)x {
     CGFloat w = CGRectGetWidth(self.trackRect);
-    if (w < 1.0 || gMRDuration <= 0) return;
-    CGPoint p = [gr locationInView:self];
-    // v0.20：热区从 ±14pt 放宽到 **±20pt**。进度条本身只有 3pt 高，
-    // 原热区虽加了 14pt 上下，但用户反馈「很难拉动」—— 手指按不准 3pt 细线。
-    // 进度条位于底部黑边内，±20pt 不会侵入视频画面区。
-    CGRect hot = [self pipTrackHotRect];
-    if (!CGRectContainsPoint(hot, p)) return;
-
-    if (gr.state == UIGestureRecognizerStateBegan) {
-        self.seeking = YES;
-        gSeekBusy = YES;
-        // v0.28：拖动期间彻底关掉自由拖动 —— 只靠 shouldBegin 的热区判定的话，
-        // 手指一旦飘出热区，窗口就可能跟着动（用户持续反馈「拖进度条窗口跟着跑」）。
-        if (gFreePan != nil) gFreePan.enabled = NO;
-        [self pipRefreshProgress];       // 先显示拇指/时间标签
-    }
-    if (gr.state == UIGestureRecognizerStateEnded
-        || gr.state == UIGestureRecognizerStateCancelled
-        || gr.state == UIGestureRecognizerStateFailed) {
-        if (self.seeking) {
-            double target = gDragTargetSec;
-            // v0.27：cur 用「外推后的当前位置」而不是裸 gMRElapsed —— MR 每 2s 才回报一次，
-            // gMRElapsed 最多可能落后 2s；后退走的是**相对**的 skipByInterval，基准越旧
-            // 落点越偏（真机 `seek 校验` 差 +7.33s / +3.91s 就是这么来的）。
-            double cur = [self pipCurrentSeconds];   // 松手瞬间当前播放位置（外推修正）
-            if (target < cur - 0.5) {
-                // v0.24：后退 seek —— 部分 App 不响应后退方向的 MRMediaRemoteSetElapsedTime，
-                // 改用 Pegasus 原生 skipByInterval（负间隔，与系统「快退」同机制）后退到目标位。
-                [self pipSeekByInterval:(target - cur)];
-                PIPLog(@"seek(back) -> target=%.2fs / %.2fs（%.0f%%）",
-                       target, gMRDuration, gMRDuration > 0 ? target / gMRDuration * 100.0 : 0);
-            } else {
-                // 前进 / 不动：官方 SetElapsedTime（已验证可用）
-                if (gMRSetElapsedTime != NULL) {
-                    gMRSetElapsedTime(target);
-                    PIPLog(@"seek -> elapsed=%.2fs / %.2fs（%.0f%%）",
-                           target, gMRDuration, gMRDuration > 0 ? target / gMRDuration * 100.0 : 0);
-                } else {
-                    PIPLog(@"MRMediaRemoteSetElapsedTime 不可用，无法 seek");
-                }
-            }
-            gMRElapsed = target;   // 立即本地校准，避免拉回旧位置
-            gMRUpdatedAt = [[NSDate date] timeIntervalSinceReferenceDate];
-            // v0.42：校验目标只在这里（真正发出 seek 后）登记一次。旧代码写在 if 块外，
-            // 手势 Ended/Cancelled/Failed 重复进入时会把陈旧 gDragTargetSec 反复重灌 ⇒
-            // 同一目标打出多次「seek 校验」（真机一次拖动刷 4 行）。
-            gSeekTargetSec = target;
-        }
-        self.seeking = NO;
-        // 进入宽限期：gSeekBusy 保持，心跳暂不覆盖进度（给 App 处理 seek 的时间，避免松手被旧进度拽回）
-        // v0.27：宽限期回到 **0.8s**。v0.26 拉到 3.5s 虽止住了来回跳，但代价是这 3.5s 内
-        // 进度按「目标位」外推、而 App 实际在别处 ⇒ 用户看到「进度条自己走时跟视频不同步」。
-        // 同步优先：只留 0.8s 让 App 处理 seek，之后立刻以 App 上报为准。
-        gSeekGraceUntil = [[NSDate date] timeIntervalSinceReferenceDate] + 0.8;
-        if (gFreePan != nil) gFreePan.enabled = gFreeMove;   // v0.28：拖动结束恢复自由态拖动
-        [self pipRefreshProgress];
-        return;
-    }
-
-    // 拖动中：x → ratio → 秒
-    CGFloat r = (p.x - CGRectGetMinX(self.trackRect)) / w;
+    if (w < 1.0 || gMRDuration <= 0) return 0;
+    CGFloat r = (x - CGRectGetMinX(self.trackRect)) / w;
     if (r < 0) r = 0;
     if (r > 1) r = 1;
-    gDragTargetSec = r * gMRDuration;
+    return r * gMRDuration;
+}
+
+// 真正发出 seek（拖动松手 / 点按共用）。调用前 self.seeking 必须已为 NO：
+// v0.45 修：旧代码在 seeking==YES 时取 cur，pipCurrentSeconds 返回的就是拖动目标 ⇒
+// target < cur - 0.5 永远不成立 ⇒ 后退 seek 的 skipByInterval 分支从未走到。
+- (void)pipCommitSeekTo:(double)target {
+    double cur = [self pipCurrentSeconds];   // 当前播放位置（外推修正）
+    if (target < cur - 0.5) {
+        // v0.24：后退 seek —— 部分 App 不响应后退方向的 SetElapsedTime，改用 Pegasus skipByInterval
+        [self pipSeekBackByInterval:(target - cur)];
+        PIPLog(@"seek(back) -> target=%.2fs / %.2fs（%.0f%%）",
+               target, gMRDuration, gMRDuration > 0 ? target / gMRDuration * 100.0 : 0);
+    } else if (gMRSetElapsedTime != NULL) {
+        gMRSetElapsedTime(target);
+        PIPLog(@"seek -> elapsed=%.2fs / %.2fs（%.0f%%）",
+               target, gMRDuration, gMRDuration > 0 ? target / gMRDuration * 100.0 : 0);
+    } else {
+        PIPLog(@"MRMediaRemoteSetElapsedTime 不可用，无法 seek");
+    }
+    gMRElapsed = target;   // 立即本地校准，避免拉回旧位置
+    gMRUpdatedAt = [[NSDate date] timeIntervalSinceReferenceDate];
+    gSeekTargetSec = target;   // v0.42：校验目标只在真正发出 seek 后登记一次
+}
+
+// 拖动 / 点按收尾：进入 0.8s 宽限期（gSeekBusy 保持），恢复自由拖动
+- (void)pipFinishSeek {
+    self.seeking = NO;
+    gSeekGraceUntil = [[NSDate date] timeIntervalSinceReferenceDate] + 0.8;
+    if (gFreePan != nil) gFreePan.enabled = gFreeMove;
     [self pipRefreshProgress];
+}
+
+// 拖动：只在 Began 判热区（v0.45：旧代码对所有 state 判热区，手指拖出热区松手时 Ended 被丢弃 ⇒
+// seeking 卡在 YES、进度条冻结、seek 没发、gFreePan 一直禁用）。Changed 时把 x 夹到轨道内。
+- (void)pipSeekGesture:(UIGestureRecognizer *)gr {
+    CGPoint p = [gr locationInView:self];
+    switch (gr.state) {
+        case UIGestureRecognizerStateBegan: {
+            if (CGRectGetWidth(self.trackRect) < 1.0 || gMRDuration <= 0) return;
+            if (!CGRectContainsPoint([self pipTrackHotRect], p)) return;
+            gDragTargetSec = [self pipSecondsForX:p.x];
+            self.seeking = YES;
+            gSeekBusy = YES;
+            // v0.28：拖动期间关掉自由拖动，避免窗口跟着跑
+            if (gFreePan != nil) gFreePan.enabled = NO;
+            [self pipRefreshProgress];
+            return;
+        }
+        case UIGestureRecognizerStateChanged:
+            if (!self.seeking) return;
+            gDragTargetSec = [self pipSecondsForX:p.x];
+            [self pipRefreshProgress];
+            return;
+        case UIGestureRecognizerStateEnded: {
+            if (!self.seeking) return;
+            double target = (CGRectGetWidth(self.trackRect) >= 1.0) ? [self pipSecondsForX:p.x] : gDragTargetSec;
+            self.seeking = NO;            // 先清，pipCommitSeekTo 才能读到真实当前位置
+            if (gMRDuration > 0) [self pipCommitSeekTo:target];
+            [self pipFinishSeek];
+            return;
+        }
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            if (!self.seeking) return;
+            [self pipFinishSeek];         // 被系统打断：不 seek，只收尾
+            return;
+        default:
+            return;
+    }
+}
+
+// v0.45：点按进度条直接跳到该位置
+- (void)pipSeekTap:(UITapGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateEnded) return;
+    if (CGRectGetWidth(self.trackRect) < 1.0 || gMRDuration <= 0) return;
+    CGPoint p = [gr locationInView:self];
+    if (!CGRectContainsPoint([self pipTrackHotRect], p)) return;
+    gSeekBusy = YES;
+    [self pipCommitSeekTo:[self pipSecondsForX:p.x]];
+    [self pipFinishSeek];
 }
 
 // v0.23：关闭按钮布局（集中一处，layoutSubviews / pipRefreshProgress / pipToggleFree 都会调）
@@ -1496,7 +1641,7 @@ static NSString *pipTimeText(double sec) {
     CGRect f = CGRectMake(CGRectGetMaxX(vr) - bs - 6.0, CGRectGetMinY(vr) + 6.0, bs, bs);
     self.closeFrame = f;
 
-    BOOL show = gFreeMove;
+    BOOL show = (gFreeMove || gBareMode) && gEnabled && !gExpandedUI;   // v0.45：极简模式也显示 ✕（系统 ✕ 被壳盖住）
     self.closeBgLayer.hidden = !show;
     self.closeXLayer.hidden = !show;
     if (!show) return;
@@ -1756,7 +1901,12 @@ static NSString *pipTimeText(double sec) {
     // 装完第一帧就有尺寸 ⇒ 重扫停摆 ⇒ 壳锁死在全屏容器上 ⇒ gExpandedUI 误判 ⇒ 整壳隐藏
     //（真机日志实锤：装壳后再无第二条 HOST 行）。静默扫描防刷屏，找到/变化才打一行。
     UIView *host = gVideoHost;
-    if (gContentVC != nil && !pipHostIsReal(host) && (gTickN++ % 5) == 0) {
+    if (gContentVC != nil && !pipHostIsReal(host) && gPickTries < PIP_PICK_MAX_TRIES
+        && (gTickN++ % 5) == 0) {
+        if (++gPickTries == PIP_PICK_MAX_TRIES) {
+            PIPLog(@"HOST tick: 真宿主 PGLayerHost* 重扫 %d 次未找到，停止重扫（沿用 %@）",
+                   PIP_PICK_MAX_TRIES, host != nil ? NSStringFromClass(host.class) : @"nil");
+        }
         gPickQuiet = YES;
         UIView *h = pipPickHostView(gContentVC);
         gPickQuiet = NO;
@@ -1777,8 +1927,8 @@ static NSString *pipTimeText(double sec) {
 
     // v0.41b：极简模式进度条画在视频内底部，原生 chrome 可能把它盖住/抢触摸 ⇒
     // 每帧把壳提到最前（安装时 bring 一次不够，原生控制条会动态提层）。仅极简模式，开销极小。
-    if (gBareMode && f.superview != nil) {
-        [f.superview bringSubviewToFront:f];
+    if (gBareMode && f.superview != nil && f.superview.subviews.lastObject != f) {
+        [f.superview bringSubviewToFront:f];   // v0.45：已在最前就不动
     }
     // ASCII 诊断（CJK 字面量会被本工具链剥离，故用纯 ASCII key）—— 每 ~2s 一行
     if (gBareMode && (gBareDiagN++ % 120) == 0) {
@@ -1796,7 +1946,7 @@ static NSString *pipTimeText(double sec) {
     // v0.11：装壳时若还没进窗口（canvas.window == nil），这里补 swizzle PiP 窗口
     if (gExtendHit && gInstalledFrame != nil) {
         UIWindow *w = gInstalledFrame.window;
-        if (w != nil) pipSwizzlePointInsideOn(w.class);
+        if (w != nil) pipSwizzleWindowClass(w.class);   // v0.45：白名单
     }
 
     if (host == nil || host.window == nil) return;
@@ -1810,8 +1960,16 @@ static NSString *pipTimeText(double sec) {
 }
 @end
 
+// v0.45：心跳暂停/恢复（壳离开窗口即暂停 —— 旧代码永不停，MR 轮询也跟着永不停）
+static void pipSyncLinkSetActive(BOOL on) {
+    if (gSyncLink == nil) return;
+    if (gSyncLink.paused == !on) return;
+    gSyncLink.paused = !on;
+    if (!on) gLastVR = (CGRect){{0,0},{0,0}};
+}
+
 static void pipEnsureSyncLink(void) {
-    if (gSyncLink != nil) return;
+    if (gSyncLink != nil) { pipSyncLinkSetActive(YES); return; }
     // 以类对象为 target：类对象永不被释放，规避 CADisplayLink 对 target 的强引用循环
     gSyncLink = [CADisplayLink displayLinkWithTarget:[PIPSyncSink class]
                                             selector:@selector(tick:)];
@@ -1966,6 +2124,28 @@ static void pipDarwinCallback(CFNotificationCenterRef center, void *observer,
     pipApplyFrameState();
 }
 
+#pragma mark - 会话重置（v0.45）
+
+// 每次新的画中画会话（loadView 装壳 / 壳重新进窗口）都把上一个视频的状态清掉。
+// 旧代码全部沿用：gMRUpdatedAt>0 ⇒「首次锚定」分支永不再走，新视频的进度条一开始用的是
+// 旧视频的时钟与时长；上次停在自由态 ⇒ 这次一开 PiP 系统拖动就被拦。
+static void pipResetSessionState(void) {
+    if (gFreeMove) pipExitFreeMove(NO);
+    gMRDuration = 0; gMRElapsed = 0; gMRUpdatedAt = 0; gMRRate = 0;
+    gMRLastRawEla = -1; gMRLastRawAt = 0; gMRAdvancing = NO;
+    gSeekSettleUntil = 0; gSeekHoldEla = -1; gSeekBusy = NO;
+    gSeekGraceUntil = 0; gSeekTargetSec = 0; gDragTargetSec = 0;
+    gABStart = -1; gABEnd = -1; gABActive = NO; gABDuration = 0;
+    gMRIsMusicApp = NO; gMRHasPlaylist = NO; gMRProhibitsSkip = NO;
+    gMRTitle = nil; gMRUniqueID = nil; gMRLastKeys = nil; gMRQueryAt = 0;
+    gPegasusElaAt = 0; gPlaying = YES;
+    gEpisodeFired = NO; gEpisodeActive = NO;
+    gExpandedUI = NO; gLastVR = (CGRect){{0,0},{0,0}};
+    gTickN = 0; gPickTries = 0;
+    gLastInteractAt = 0; gBarsDimmed = NO; gLastLongPressEndAt = 0;
+    gPanBlockLogN = 0; gPanBlockLastKey = -1;
+}
+
 #pragma mark - Hooks
 
 // Pegasus 单独成组：Pegasus.framework 可能是懒加载的，跟 SBPIP 放在同一个默认组里，
@@ -1999,10 +2179,11 @@ static NSTimeInterval gEpisodeNoListT = 0;   // v0.37e：list=0 的 noop 提示�
 static BOOL pipHandleEpisodePan(UIPanGestureRecognizer *sender) {
     // 任何短路分支都要清掉 gEpisodeActive，避免它卡住导致系统 pan（移窗）被永久阻断
     if (!gEpisodeSwipe) { gEpisodeActive = NO; return NO; }   // 设置关了
+    if (!gEnabled)      { gEpisodeActive = NO; return NO; }   // v0.45：总开关关了
     if (gFreeMove)      { gEpisodeActive = NO; return NO; }   // 自由态：竖向滑留给自由拖动窗口
     if (gSeekBusy)      { gEpisodeActive = NO; return NO; }   // 进度条拖动中
     PIPFrameView *cv = gInstalledFrame;
-    if (cv == nil) { gEpisodeActive = NO; return NO; }        // 没壳就无从换算，放行系统逻辑
+    if (cv == nil || cv.hidden || cv.window == nil) { gEpisodeActive = NO; return NO; }   // 没壳/壳隐藏，放行系统逻辑
     // v0.37e 智能分流：App 未上报播放列表(list=0，即 [kMRKeyTotalTracks]<=1) 时**完全不接管**
     // 竖向滑动 —— 竖滑照旧用于移动窗口，也不发必然无效的 MR 切集命令。
     // 理由：切集只在「既用画中画、又注册了 MR 上一首/下一首」的 App 上才可能生效，交集很窄；
@@ -2099,6 +2280,7 @@ static BOOL pipHandleEpisodePan(UIPanGestureRecognizer *sender) {
             return;
         }
 
+        pipResetSessionState();   // v0.45：新会话，清掉上一个视频的状态
         UIView *videoHost = pipPickHostView(content);
         if (videoHost == nil) return;
         gVideoHost = videoHost;   // 壳的矩形参照物（弱引用，几何就绪前会在 tick 里重解析）
@@ -2135,6 +2317,8 @@ static BOOL pipHandleEpisodePan(UIPanGestureRecognizer *sender) {
         [canvas bringSubviewToFront:frame];
         gInstalledFrame = frame;
         pipEnsureSyncLink();   // v0.7：无卡顿心跳，保证 host 解析就绪后外框持续重画
+        // v0.45：还没进窗口就先暂停，didMoveToWindow 会在真正上屏时恢复
+        pipSyncLinkSetActive(frame.window != nil);
         pipApplyFreeMovePref();   // v0.16：应用「长按解除吸附」初始偏好
 
         // v0.11：命中区扩展 —— 壳画在窗口外（底部黑边）也能收触摸，按钮才敢放黑边。
@@ -2148,7 +2332,7 @@ static BOOL pipHandleEpisodePan(UIPanGestureRecognizer *sender) {
         pipSwizzlePointInsideOn(canvas.class);
         UIWindow *win = canvas.window;
         if (win != nil) {
-            pipSwizzlePointInsideOn(win.class);
+            pipSwizzleWindowClass(win.class);   // v0.45：白名单
             PIPLog(@"hit canvas=%@ win=%@ winBounds=%@ winFrame=%@",
                    NSStringFromClass(canvas.class), NSStringFromClass(win.class),
                    NSStringFromCGRect(win.bounds), NSStringFromCGRect(win.frame));
@@ -2215,12 +2399,11 @@ static BOOL pipHandleEpisodePan(UIPanGestureRecognizer *sender) {
             id rate = d[@"playbackRate"];
             if (rate != nil) {
                 BOOL nowPlaying = [rate doubleValue] > 0.0;
+                // v0.45：只在播放状态翻转时打日志（旧代码每个 diff 都打，FileLog 默认开 ⇒ 刷屏 + 主线程 IO）
                 if (nowPlaying != gPlaying) {
                     gPlaying = nowPlaying;
-                    // v0.17：按钮已移除，播放状态变化时不再需要刷新图标；
-                    // 仅保留状态本身（供未来可能的 UI 使用）
+                    PIPLog(@"STATE playing=%d diff=%@", nowPlaying, d);
                 }
-                PIPLog(@"STATE diff=%@", d);
             }
             // ★ v0.28：进度条改以 **Pegasus 自己的播放状态** 为准。
             // 真机证据：MediaRemote 的 ElapsedTime 对短视频 App 更新极稀疏 ——
@@ -2249,6 +2432,7 @@ static BOOL pipHandleEpisodePan(UIPanGestureRecognizer *sender) {
                 if (pRate >= 0.0) gMRRate = pRate;
                 if (pEla >= 0.0) {
                     double tNow = [[NSDate date] timeIntervalSinceReferenceDate];
+                    gPegasusElaAt = tNow;   // v0.45：Pegasus 新鲜期内 MR elapsed 不再喂播放时钟
                     // v0.29：Pegasus 的 elapsed 也走统一播放时钟逻辑（锚定/循环/追平，不直接覆盖）
                     pipAdoptElapsed(pEla, gMRDuration, gMRRate, tNow);
                 }

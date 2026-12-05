@@ -67,7 +67,14 @@ static void pipPrefsLogEx(BOOL force, NSString *line) {
 
 @protocol PiPSliderRowDelegate <NSObject>
 - (void)pipSliderValueChanged:(UISlider *)slider specifier:(PSSpecifier *)specifier;
+// v0.45：松手（TouchUp / Cancel）时调用：落盘 + 一定补发通知（拖动中的通知有 120ms 节流，只有前沿）
+- (void)pipSliderValueCommitted:(UISlider *)slider specifier:(PSSpecifier *)specifier;
 @end
+
+// FrameColor 0/1/2 的显示名（拖动中与刷新共用）
+static NSString *pipColorName(NSInteger ci) {
+    return (ci == 0 ? @"白" : (ci == 2 ? @"青" : @"黑"));
+}
 
 @interface PiPSliderCell : UITableViewCell
 @property (nonatomic, retain) PSSpecifier *pipSpecifier;
@@ -103,6 +110,8 @@ static void pipPrefsLogEx(BOOL force, NSString *line) {
         _slider = [[UISlider alloc] init];
         [_slider addTarget:self action:@selector(pipSliderChanged:)
           forControlEvents:UIControlEventValueChanged];
+        [_slider addTarget:self action:@selector(pipSliderEnded:)
+          forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
         [self.contentView addSubview:_slider];
     }
     return self;
@@ -136,7 +145,7 @@ static void pipPrefsLogEx(BOOL force, NSString *line) {
         // 外框颜色：0=白 1=黑 2=青，滑条取整并回显颜色名
         NSInteger ci = (NSInteger)round(_slider.value);
         _slider.value = (CGFloat)ci;
-        _valueLabel.text = (ci == 0 ? @"白" : (ci == 2 ? @"青" : @"黑"));
+        _valueLabel.text = pipColorName(ci);
     } else {
         _valueLabel.text = [NSString stringWithFormat:@"%.0f", _slider.value];
     }
@@ -155,11 +164,24 @@ static void pipPrefsLogEx(BOOL force, NSString *line) {
 }
 
 - (void)pipSliderChanged:(UISlider *)sl {
-    _valueLabel.text = [NSString stringWithFormat:@"%.0f", sl.value];
+    // v0.45：外框颜色拖动中也显示 白/黑/青（旧代码显示 0/1/2）
+    if ([[self.pipSpecifier propertyForKey:@"key"] isEqualToString:@"FrameColor"]) {
+        _valueLabel.text = pipColorName((NSInteger)round(sl.value));
+    } else {
+        _valueLabel.text = [NSString stringWithFormat:@"%.0f", sl.value];
+    }
     id target = self.pipSpecifier.target;
     if ([target conformsToProtocol:@protocol(PiPSliderRowDelegate)]) {
         [(id<PiPSliderRowDelegate>)target pipSliderValueChanged:sl
                                                      specifier:self.pipSpecifier];
+    }
+}
+
+- (void)pipSliderEnded:(UISlider *)sl {
+    id target = self.pipSpecifier.target;
+    if ([target conformsToProtocol:@protocol(PiPSliderRowDelegate)]) {
+        [(id<PiPSliderRowDelegate>)target pipSliderValueCommitted:sl
+                                                       specifier:self.pipSpecifier];
     }
 }
 
@@ -325,9 +347,8 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (d == nil) d = [NSMutableDictionary dictionary];
     if (value) d[key] = value; else [d removeObjectForKey:key];
     BOOL ok = [d writeToFile:kPIPGlobalPlist atomically:YES];
-    // v0.37f 诊断：回读校验，确认值真的落到全局 plist（而不是写完就没了）
-    NSDictionary *back = [NSDictionary dictionaryWithContentsOfFile:kPIPGlobalPlist];
-    pipPrefsLog(@"mirror key=%@ value=%@ write=%d back=%@", key, value, ok, back[key]);
+    // v0.45：去掉每次写后的回读校验 + 日志（滑块拖动时是 60Hz 的磁盘 IO）；只在非节流写入（开关 / 松手）时记一行
+    if (!throttle) pipPrefsLog(@"mirror key=%@ value=%@ write=%d", key, value, ok);
 
     BOOL post = YES;
     if (throttle) {
@@ -347,16 +368,22 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)pipSliderValueChanged:(UISlider *)slider specifier:(PSSpecifier *)specifier {
     NSString *key = [specifier propertyForKey:@"key"];
     if (key == nil) return;
-    if ([key isEqualToString:@"FrameColor"]) {
-        NSInteger ci = (NSInteger)round(slider.value);   // 外框颜色取整 0/1/2
-        slider.value = (CGFloat)ci;
-        [self pipMirrorPref:key value:@(ci) throttle:YES];
-        pipPrefsLog(@"slider %@ -> %ld（%@）", key, (long)ci,
-                    (ci == 0 ? @"白" : (ci == 2 ? @"青" : @"黑")));
-    } else {
-        [self pipMirrorPref:key value:@(slider.value) throttle:YES];
-        pipPrefsLog(@"slider %@ -> %.0f", key, (double)slider.value);
-    }
+    // v0.45：拖动中只做节流的实时预览，不写日志；值统一取整（界面本就显示整数）
+    [self pipMirrorPref:key value:[self pipSliderStoredValue:slider key:key] throttle:YES];
+}
+
+- (NSNumber *)pipSliderStoredValue:(UISlider *)slider key:(NSString *)key {
+    if ([key isEqualToString:@"FrameColor"]) return @((NSInteger)round(slider.value));
+    return @(round(slider.value));
+}
+
+- (void)pipSliderValueCommitted:(UISlider *)slider specifier:(PSSpecifier *)specifier {
+    NSString *key = [specifier propertyForKey:@"key"];
+    if (key == nil) return;
+    NSNumber *v = [self pipSliderStoredValue:slider key:key];
+    if ([key isEqualToString:@"FrameColor"]) slider.value = v.floatValue;   // 吸附到 0/1/2
+    [self pipMirrorPref:key value:v throttle:NO];   // 非节流 ⇒ 必定发通知，最终值一定送达
+    pipPrefsLog(@"slider %@ committed -> %@", key, v);
 }
 
 #pragma mark - 开关回调（PiPSwitchCell 调用，直接落全局 plist）

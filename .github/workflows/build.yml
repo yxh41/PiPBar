@@ -57,7 +57,10 @@ jobs:
         run: |
           HASH=$(git rev-parse --short=7 HEAD 2>/dev/null || echo dev)
           echo "commit hash: $HASH"
-          sed -i '' "s|^Version:.*|Version: 0.0.1+$HASH|" control
+          # 版本 = control 里的基础版本 + 运行序号 + 哈希：dpkg 能按 run_number 单调比较
+          # （旧的 0.0.1+<hash> 哈希不单调，包管理器可能把新版本当降级）
+          BASE=$(grep '^Version:' control | sed 's/^Version: *//;s/+.*//')
+          sed -i '' "s|^Version:.*|Version: ${BASE}+${GITHUB_RUN_NUMBER}.${HASH}|" control
           echo "control Version -> $(grep '^Version:' control)"
           sed -i '' -E "s|^#define PIP_BUILD_TAG @\"([^\"+]*)(\+[^\"]*)?\"|#define PIP_BUILD_TAG @\"\1+$HASH\"|" Tweak.x
           echo "build tag -> $(grep '^#define PIP_BUILD_TAG' Tweak.x)"
