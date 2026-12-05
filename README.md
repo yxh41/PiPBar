@@ -1,7 +1,7 @@
 # PiPBar — 画中画增强（iOS 16 / roothide）
 
-给 iOS 系统画中画加一圈「手机壳」式外框：**顶部与左右同宽，底部加宽**，
-底部放置控制条 —— 上一曲 / 播放暂停 / 下一曲（安卓 PiP 同款交互）。
+给 iOS 系统画中画加上**画面内的可拖动进度条**和一组手势：点按快进快退、播放暂停、
+双击回到全屏、上下滑切集、长按自由摆放、A-B 复读。v0.46 起只保留极简模式（外框模式已移除）。
 
 - 目标环境：iPhone 12 Pro / iOS 16.4.1 / roothide（Dopamine）/ arm64e
 - 作用进程：SpringBoard（系统画中画的宿主）
@@ -9,65 +9,54 @@
 - 机制参考：FreePIP（sohsatoh）验证过「系统 PiP 在 SpringBoard 进程、
   SBPIPContainerViewController → PGPictureInPictureViewController」这条链路；
   本项目只参考该公开机制结论，**代码独立实现**（FreePIP 为 GPL-3，避免协议传染）。
-  媒体控制走 Pegasus 的 `PGCommand +commandForPlaybackAction:` /
-  `PGPictureInPictureViewController handleCommand:` 跨进程命令通道。
+  媒体控制走 Pegasus 的 `PGCommand` / `PGPictureInPictureViewController handleCommand:` 命令通道，
+  进度走 MediaRemote + Pegasus 播放状态。
 
 ## 构建
 
 推 main 后手动触发 `Build PiPBar (roothide)`，deb 从 `deb-artifacts` 分支
 `out/pipbar_<sha>.deb` 取（双通道：upload-artifact + 孤儿分支）。
+包版本 = `control` 的基础版本 + `+<run_number>.<hash>`，单调递增。
 
-## 安装后怎么用
+## 手势分区
 
-1. 安装 deb → **注销重装载（respring / 重启用户空间）**，SpringBoard 重启即生效。
-2. **设置 App → 往下翻 → PiPBar**（面板 7 项）：
+```
+┌──────────┬──────────────────┬──────────┐
+│  系统    │  单击 播放/暂停   │  系统    │   ← 上 1/3（两角各 25% 宽留给系统 ✕ / 还原）
+├──────────┼──────────────────┼──────────┤
+│ 单击快退 │   双击 回到全屏   │ 单击快进 │   ← 左右各 35%，中间 30%
+├──────────┴──────────────────┴──────────┤
+│ ━━━━━━━━━━ 进度条（点按/拖动，长按 A-B）│
+└─────────────────────────────────────────┘
+整窗：长按 = 自由摆放（再长按恢复吸附，自由态右上角有 ✕）；上下滑 = 切集（仅 App 有播放列表时）
+```
 
-   | 项 | 默认 | 说明 |
-   |---|---|---|
-   | 启用 | 开 | 关掉后不再装壳、不拦任何系统手势（hook 仍在，respring 后新开的画中画完全原生） |
-   | 显示外框 | 开 | 圆角「手机壳」：顶/左右同宽 |
-   | 显示控制按钮 | 开 | 底部三颗：上一个 / 播放暂停 / 下一个（无切歌能力时回退 ±10s） |
-   | 左右键优先切歌 | 开 | 走 MediaRemote 切歌通道；关掉则始终只做 ±10s 快退快进 |
-   | 外框宽度 | 8 | 4–24 pt（v0.5 由 12 改 8：顶/左右更细）。下方实时显示当前值 |
-   | 底部高度 | 40 | 28–80 pt，比左右宽的那条。下方实时显示当前值 |
-   | 文件日志 | 开 | 装完 respring 即有 `/var/mobile/Library/Logs/PiPBar.log` |
-   | 调试日志 | 关 | 额外打 `HIER` 视图层级树（排查画错位时用） |
+功能关掉的区域不再接管触摸，直接交给系统。
 
-   改任意一项**不用 respring**，走 Darwin 通知即时热生效。
-   **面板本身装完第一次 respring 后才会出现；若没有，把设置 App 上划杀掉再开。**
+## 设置（设置 App → PiPBar）
 
-3. 播放任意支持画中画的视频（Safari/腾讯视频/B站等）→ 上滑触发 PiP，
-   出现即自动套上外框；拖动、单击展开、双击缩放等原生手势保持可用。
+顶部是一张手势示意图，关掉的功能显示为灰色。改任意一项立即生效，不用 respring。
 
-## 日志怎么看
+| 分组 | 项 | 默认 |
+|---|---|---|
+| — | 启用 PiPBar | 开 |
+| 进度条 | 显示进度条 / 静置后淡出 | 开 / 开 |
+| 点按 | 单击左右快退快进 / 步长（5·10·15·30 秒）/ 单击顶部播放暂停 / 双击中间回到全屏 | 开 / 10 秒 / 开 / 开 |
+| 滑动与长按 | 上下滑切集 / 长按画面自由摆放 / 长按进度条 A-B 复读 | 关 / 开 / 关 |
+| 诊断 | 诊断日志（含 HIER 视图层级）/ 清空日志 | 关 |
 
-- **文件**（推荐）：「文件日志」默认开，触发一次 PiP 后即有 →
-  用 Filza 打开 `/var/mobile/Library/Logs/PiPBar.log`（看不到文件 = 还没触发过 PiP，或 tweak 没加载）。
-- **syslog / Console**：过滤关键字 `[PiPBar`。
-- 关键行含义：
-  - `HOST <- scan(strong)` → 已找到真正的视频宿主层（最理想）
-  - `HOST candidate xxx 不可用` → 该私有 ivar 名在本系统不存在（正常，会换下一级）
-  - `HOST fallback -> contentViewController.view` → 三级都没命中，会回到 v0.1 的错位行为，
-    **请开「调试日志」把 `HIER` 那段回传**
-  - `CMD playbackAction=N` → 用户点系统控制时上报的命令码（接通上一曲/下一曲的依据）
-  - `reload applied:` → 设置改动已热生效
+升级到 v0.46 时会一次性删除外框模式的旧设置项，并把诊断日志重置为关。
+
+## 日志
+
+打开「诊断日志」后：Filza 看 `/var/mobile/Library/Logs/PiPBar.log`，或 syslog 过滤 `[PiPBar`。
+每次 respring 都会在 syslog 打一行带 build tag 的横幅（不受开关影响），用来确认装的是哪个版本。
 
 ## 已知限制
 
-- 播放/暂停、进度拖动均可用（进度条走 `MRMediaRemoteSetElapsedTime` 官方 seek 接口）。
-  直播流/无总时长时不显示进度条。
-- **长按解除吸附**（v0.16）：系统 PiP 用 NSLayoutConstraint 把窗口钉在屏幕边缘，
-  长按画面可切换「自由摆放」，之后可任意拖动、双指缩放（0.5x~2.5x），再长按恢复吸附。
-  机制参考 FreePIP（sohsatoh，GPL-3）——仅借鉴思路，代码独立实现。
-- **外框宽度可拉到 0**（v0.18）：0 = 不显示顶/左右边框，此时整圈壳不绘制（含内沿高光）。
-- **切歌的硬限制（实测）**：短视频类 App（如抖音）虽完整注册了 NowPlaying 信息，
-  但**不实现 `MPRemoteCommandCenter` 的 nextTrack/previousTrack handler**，
-  系统切歌命令送达后无人处理（实测连发十余次 title 恒定不变）——
-  这不是 tweak 能弥补的，需要 App 侧实现。故 v0.16 **移除了三颗自绘按钮**（切歌不可用），
-  播放控制改用系统自带控制条。
+- 直播流 / 无总时长时不显示进度条，快进快退也不生效。
+- 切集依赖 App 实现 MediaRemote 上一首/下一首；抖音、B 站单视频这类不支持，PiPBar 会自动不接管竖滑。
 - 只支持系统原生 PiP，App 内自建的假画中画不在射程内。
-- roothide 下设置面板走「编译型 PreferenceLoader bundle + 全局 plist 直写桥」
-  （绕过 per-app NSUserDefaults 容器隔离，SpringBoard 才能读到）。
 
 ## 版本
 
@@ -167,6 +156,10 @@
   ③ 设置新增开关「左右键优先切歌」（默认开）；按钮图标恢复
      `backward.end.fill`/`forward.end.fill` 切歌语义。
 
+- v0.46（只留极简模式）：外框模式整体移除（外壳绘制、外框配色、pointInside 命中区扩展 swizzle 全删）；
+  每个手势单独开关、关掉的分区不接管触摸；顶部两角让给系统原生按钮，自绘 ✕ 只在自由摆放时出现；
+  关进度条不再连带手势失效；新增「静置后淡出」开关；设置页重排 + 手势示意图 + 步长分段选择 + 清空日志；
+  诊断日志合一默认关；旧设置一次性清理。
 - v0.45（审查修复批）：
   ① 画中画关闭后心跳（CADisplayLink）与 MediaRemote 1s 轮询不再常驻 SpringBoard（壳离开窗口即暂停）；
   ② 每次新画中画重置会话状态（进度时钟 / 时长 / A-B / 自由态 / 播放列表判据）；
@@ -179,13 +172,3 @@
   ⑦ pointInside swizzle 类型编码 / 继承实现修正，窗口类白名单；宿主重扫 5s 后停止；
   ⑧ 日志改异步串行写；滑块松手必定落盘并通知；版本号改为 `0.45+<run>.<hash>`（单调递增）。
 
-## 设置
-
-设置 → PiPBar：启用 / 显示外框 / 可拖动进度条 / 允许长按解除吸附 / 扩展命中区 / 外框宽度 / 底部高度 /
-快进快退步长 / 单指上下滑切集 / 双击还原全屏 / A-B 复读 / 极简模式 / 外框颜色 / 外框不透明度 / 日志总开关 / 调试日志。
-所有开关走 Darwin 通知（com.zlhkf.pipbar.reload），**改完立即生效，无需 respring**。
-
-## 日志
-
-- 文件：`/var/mobile/Library/Logs/PiPBar.log`（设置里开「文件日志」，Filza 直接翻，超 256KB 自动清空重记）
-- syslog：搜 `[PiPBar`

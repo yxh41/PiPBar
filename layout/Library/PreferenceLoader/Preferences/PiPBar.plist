@@ -11,7 +11,7 @@
 		<key>detail</key>
 		<string>PiPBarSettingsController</string>
 		<key>footerText</key>
-		<string>画中画增强：外框 + 底部控制条（roothide / iOS 16）</string>
+		<string>画中画增强：画面内进度条 + 手势（roothide / iOS 16）</string>
 		<key>icon</key>
 		<string>icon.png</string>
 		<key>isController</key>

@@ -1,5 +1,13 @@
 // PiPBar — 画中画增强（外框 + 底部控制条）
 //
+// v0.46（只留极简模式）：
+//   * 外框模式整体移除：外壳 / 底部黑边绘制、外框配色、命中区扩展（pointInside swizzle 全删）
+//   * 进度条与手势全部画在画面内；每个手势单独开关（左右快进退 / 顶部播放暂停 / 双击还原 /
+//     竖滑切集 / 长按自由摆放 / 长按进度条 A-B）；功能全关的区域不再接管触摸
+//   * 顶部两角（各 25% 宽、上 1/3 高）让给系统原生按钮；自绘 ✕ 只在自由摆放时出现
+//   * 进度条关闭时手势照常工作（旧极简模式关进度条 = 整壳隐藏、手势全失效）
+//   * 新增「静置淡出」开关；诊断日志合一（含 HIER），默认关
+//
 // v0.45（审查修复批）：
 //   * 画中画关闭后 CADisplayLink 心跳 + MediaRemote 1s 轮询永不停止 → 壳 didMoveToWindow 暂停/恢复
 //   * 每次新画中画重置会话全局量（进度时钟/A-B/自由态/播放列表判据…），不再沿用上一个视频
@@ -43,25 +51,21 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <dlfcn.h>
 
-#define PIP_BUILD_TAG @"v0.45-fixes"
+#define PIP_BUILD_TAG @"v0.46-minimal"
 #define PIP_NOTIFY "com.zlhkf.pipbar.reload"
 #define PIP_NOTIFY_S @"com.zlhkf.pipbar.reload"
 
 // —— 偏好（CFPreferences 直读全局 plist；SpringBoard 以 mobile 身份运行，无容器隔离坑）——
 static BOOL gEnabled = YES;
-static BOOL gShowFrame = YES;
-static BOOL gFileLog = YES;       // 默认开：日志是排障生命线，别让用户摸黑
-static BOOL gDebugLog = NO;
-static CGFloat gFrameW = 8.0;     // 顶/左右边框宽（用户反馈 12 太粗 → 默认 8）
-static CGFloat gBarH = 40.0;      // 底部控制条高
-static BOOL gExtendHit = YES;        // 扩展命中区：让壳外/底部黑边也能接收触摸（按钮放黑边的前提）
-static BOOL gShowBarProgress = YES;  // 显示底部可拖动进度条
-static BOOL gFreeMoveAllowed = YES;  // v0.45：FreeMove 偏好 = 是否允许长按解除吸附（不再是「当前是否自由态」）
-static NSInteger gFrameColor = 1;     // 外框颜色：0 白 / 1 黑 / 2 主题青
-static CGFloat gFrameOpacity = 0.55;  // 外框不透明度（plist 存百分数，读时 /100）
-static double gSkipSeconds = 10.0;    // 左右快进退步长（秒）
-static BOOL gEpisodeSwipe = YES;      // 单指上下滑切上/下一集（全局；App 不支持时静默无效）
-static BOOL gDoubleTapRestore = YES;  // v0.38：双击 = 还原全屏（Pegasus commandForRestoreFromPIP）
+static BOOL gFileLog = NO;           // v0.46：诊断日志（syslog + 文件 + HIER 视图层级），默认关
+static BOOL gShowBarProgress = YES;  // 显示画面内底部可拖动进度条
+static BOOL gAutoDim = YES;          // v0.46：静置 3s 后进度条淡出（防挡字幕）
+static BOOL gTapSkip = YES;          // v0.46：单击左/右侧快退/快进
+static double gSkipSeconds = 10.0;   // 左右快进退步长（秒；设置页为 5/10/15/30 分段）
+static BOOL gTapPlayPause = YES;     // v0.46：单击顶部中间 = 播放/暂停
+static BOOL gDoubleTapRestore = YES; // v0.38：双击中间 = 还原全屏（Pegasus commandForRestoreFromPIP）
+static BOOL gEpisodeSwipe = NO;      // 单指上下滑切集（v0.46 默认关；仅 App 有播放列表时接管）
+static BOOL gFreeMoveAllowed = YES;  // v0.45：长按画面 = 自由摆放（功能开关，不是当前状态）
 
 // v0.40：A-B 复读（长按进度条设 A/B 点，心跳越界跳回 A）
 static BOOL gABRepeat = NO;          // 设置总开关
@@ -69,9 +73,6 @@ static double gABStart = -1;         // A 点（循环起点，绝对秒）；-1
 static double gABEnd = -1;           // B 点（循环终点）
 static BOOL gABActive = NO;          // A、B 皆设且 B>A ⇒ 进入循环
 static double gABDuration = 0;       // 设 A 时的总时长，用于检测换片/换集失效
-
-// v0.41：极简模式（无外框，进度条画进视频画面内底部，双击还原走中间死区）
-static BOOL gBareMode = NO;          // 默认关：保持原外框模式；开：不画外框壳、进度条内移
 
 // roothide per-app 容器隔离：Settings 里 CFPreferences 写的域，SpringBoard 读不到
 // （MapAdKiller/Oback 双双踩实）。范式同款：全局 plist 文件直读，两个进程命中同一物理文件。
@@ -89,42 +90,24 @@ static id pipPref(NSString *key) {
 static void pipReadPrefs(void) {
     gPrefSnapshot = [NSDictionary dictionaryWithContentsOfFile:@PIP_GLOBAL_PLIST] ?: @{};
     id v;
+    // v0.46：外框相关 key（ShowFrame / ExtendHit / FrameWidth / BarHeight / FrameColor /
+    // FrameOpacity / BareMode）以及 DebugLog 已废弃，老 plist 里残留的值直接忽略。
     if ((v = pipPref(@"Enabled")) != nil) gEnabled = [v boolValue];
-    if ((v = pipPref(@"ShowFrame")) != nil) gShowFrame = [v boolValue];
     if ((v = pipPref(@"FileLog")) != nil) gFileLog = [v boolValue];
-    if ((v = pipPref(@"DebugLog")) != nil) gDebugLog = [v boolValue];
-    if ((v = pipPref(@"ExtendHit")) != nil) gExtendHit = [v boolValue];
     if ((v = pipPref(@"ShowProgress")) != nil) gShowBarProgress = [v boolValue];
-    // gFreeMove 声明在后面（与 FreePIP 手势实现放在一起），故在 pipApplyFrameState 前补读
-    if ((v = pipPref(@"FreeMove")) != nil) gFreeMoveAllowed = [v boolValue];
-    if ((v = pipPref(@"FrameWidth")) != nil) {
-        CGFloat f = [v floatValue];
-        // v0.18：下限由 2 放宽到 0（0 = 不显示顶/左右边框）。
-        // 此前硬编码 f >= 2.0 会把用户拉到 0 的值直接丢弃，导致「调 0 了仍有边框」。
-        if (f >= 0.0 && f <= 30.0) gFrameW = f;
-    }
-    if ((v = pipPref(@"BarHeight")) != nil) {
-        CGFloat f = [v floatValue];
-        if (f >= 20.0 && f <= 100.0) gBarH = f;
-    }
+    if ((v = pipPref(@"AutoDim")) != nil) gAutoDim = [v boolValue];
+    if ((v = pipPref(@"TapSkip")) != nil) gTapSkip = [v boolValue];
     if ((v = pipPref(@"SkipSeconds")) != nil) {
         double s = [v doubleValue];
         if (s >= 1.0 && s <= 60.0) gSkipSeconds = s;
     }
-    if ((v = pipPref(@"EpisodeSwipe")) != nil) gEpisodeSwipe = [v boolValue];
+    if ((v = pipPref(@"TapPlayPause")) != nil) gTapPlayPause = [v boolValue];
     if ((v = pipPref(@"DoubleTapRestore")) != nil) gDoubleTapRestore = [v boolValue];
+    if ((v = pipPref(@"EpisodeSwipe")) != nil) gEpisodeSwipe = [v boolValue];
+    if ((v = pipPref(@"FreeMove")) != nil) gFreeMoveAllowed = [v boolValue];
     if ((v = pipPref(@"ABRepeat")) != nil) gABRepeat = [v boolValue];
     // v0.40：A-B 开关关闭时立即清除已设点，避免残留循环
     if (!gABRepeat) { gABStart = -1; gABEnd = -1; gABActive = NO; gABDuration = 0; }
-    if ((v = pipPref(@"BareMode")) != nil) gBareMode = [v boolValue];
-    if ((v = pipPref(@"FrameColor")) != nil) {
-        NSInteger c = [v integerValue];
-        if (c >= 0 && c <= 2) gFrameColor = c;
-    }
-    if ((v = pipPref(@"FrameOpacity")) != nil) {
-        double o = [v doubleValue] / 100.0;   // plist 存百分数
-        if (o >= 0.1 && o <= 1.0) gFrameOpacity = o;
-    }
     gPrefSnapshot = nil;
 }
 
@@ -154,6 +137,8 @@ static void pipFileWrite(NSString *line) {
                 df = [[NSDateFormatter alloc] init];
                 df.dateFormat = @"yyyy-MM-dd HH:mm:ss";
             }
+            // v0.46：日志被设置页「清空日志」删掉后，常驻句柄会写进已删除的文件 ⇒ 每行确认文件还在
+            if (fh != nil && ![fm fileExistsAtPath:path]) { [fh closeFile]; fh = nil; }
             // 每 64 行查一次大小；超 256KB 截断（从头记）
             if ((writes++ % 64) == 0) {
                 NSDictionary *attr = [fm attributesOfItemAtPath:path error:nil];
@@ -205,6 +190,23 @@ static void pipMigratePrefsFile(void) {
             PIPLogBoot(@"migrated prefs plist: %@ -> %@", src, dst);
         }
     } @catch (NSException *e) { /* 迁移失败不影响主流程 */ }
+}
+
+// v0.46：偏好结构升级（一次性，幂等）—— 删掉外框模式的废弃 key；诊断日志改为默认关，
+// 老版本默认开留下的 FileLog / DebugLog 一并清掉（用户想要再去设置里打开）。
+static void pipUpgradePrefsSchema(void) {
+    @try {
+        NSMutableDictionary *d = [NSMutableDictionary dictionaryWithContentsOfFile:@PIP_GLOBAL_PLIST];
+        if (d == nil) return;
+        if ([d[@"PrefsVersion"] integerValue] >= 46) return;
+        [d removeObjectsForKeys:@[@"ShowFrame", @"ExtendHit", @"FrameWidth", @"BarHeight",
+                                  @"FrameColor", @"FrameOpacity", @"BareMode",
+                                  @"DebugLog", @"FileLog"]];
+        d[@"PrefsVersion"] = @46;
+        if ([d writeToFile:@PIP_GLOBAL_PLIST atomically:YES]) {
+            PIPLogBoot(@"prefs schema upgraded to v46 (frame keys removed, diagnostic log off)");
+        }
+    } @catch (NSException *e) { /* 升级失败不影响主流程 */ }
 }
 
 // —— Pegasus / SpringBoard 私有类（@interface 只给编译器看类型；类一律运行时解析）——
@@ -455,18 +457,6 @@ static void pipMRRefresh(void) {
 
 #pragma mark - 外框 + 按钮条
 
-// v0.30：外框配色（颜色预设 × 不透明度）
-static UIColor *pipFrameFill(void) {
-    switch (gFrameColor) {
-        case 0: return [UIColor colorWithWhite:1.0 alpha:gFrameOpacity];                       // 白
-        case 2: return [UIColor colorWithRed:0.0 green:0.45 blue:0.50 alpha:gFrameOpacity];     // 主题青
-        default: return [UIColor colorWithWhite:0.0 alpha:gFrameOpacity];                       // 黑
-    }
-}
-static UIColor *pipFrameEdge(void) {
-    return [UIColor colorWithWhite:1.0 alpha:0.18];   // 内沿发丝高光，任何底色上都分隔
-}
-
 // v0.32：点按快进退的命中分区 —— 仅视频左右两侧（外 35%）归我们快进退，
 // 中间 30% 留作死区交给系统原生 PiP 控制（播放/暂停等）。
 // v0.34：顶部 1/3 也死区 —— 系统原生位于画中画上部的两个按钮（播放/暂停等）要能点到。
@@ -495,10 +485,24 @@ static BOOL pipBareRestoreZone(CGPoint p, CGRect vr) {
     return (p.x >= leftEdge && p.x <= rightEdge);
 }
 
+// v0.46：顶部两角（各 25% 宽、上 1/3 高）让给系统原生按钮（关闭 / 还原等），本壳不接管。
+static BOOL pipSystemCornerZone(CGPoint p, CGRect vr) {
+    if (vr.size.width < 8.0 || vr.size.height < 8.0) return NO;
+    if (p.y >= CGRectGetMinY(vr) + vr.size.height * 0.33) return NO;
+    return (p.x < CGRectGetMinX(vr) + vr.size.width * 0.25)
+        || (p.x > CGRectGetMaxX(vr) - vr.size.width * 0.25);
+}
+
+// v0.46：顶部中间带（上 1/3、去掉两角）= 单击播放/暂停
+static BOOL pipPlayPauseZone(CGPoint p, CGRect vr) {
+    if (vr.size.width < 8.0 || vr.size.height < 8.0) return NO;
+    if (!CGRectContainsPoint(vr, p)) return NO;
+    if (p.y >= CGRectGetMinY(vr) + vr.size.height * 0.33) return NO;
+    return !pipSystemCornerZone(p, vr);
+}
+
 @interface PIPFrameView : UIView <UIGestureRecognizerDelegate>
-@property (nonatomic, strong) CAShapeLayer *caseLayer;
-@property (nonatomic, strong) CAShapeLayer *edgeLayer;
-@property (nonatomic, strong) CAShapeLayer *barLayer;
+@property (nonatomic, strong) CAShapeLayer *barLayer;   // 进度条底衬（压在画面上，保证浅色画面也看得见）
 // v0.15 进度条：轨道 / 已播放 / 拖动拇指 / 时间标签 / 拖动手势
 @property (nonatomic, strong) CAShapeLayer *trackLayer;
 @property (nonatomic, strong) CAShapeLayer *fillLayer;
@@ -525,8 +529,6 @@ static BOOL pipBareRestoreZone(CGPoint p, CGRect vr) {
 @property (nonatomic, strong) UITapGestureRecognizer *fullTap;
 // v0.44：顶部单击 = 播放/暂停
 @property (nonatomic, strong) UITapGestureRecognizer *playTap;
-// v0.11：外框矩形（本壳坐标系，含底部黑边）—— 供 pointInside 扩展命中区用
-@property (nonatomic, assign) CGRect hitRect;
 // v0.15：拖动中（此时进度由手指决定，不被心跳覆盖）
 @property (nonatomic, assign) BOOL seeking;
 @property (nonatomic, assign) CGRect trackRect;
@@ -669,150 +671,14 @@ static void pipApplyFreeMovePref(void) {
     if (gFreeMove && (!gFreeMoveAllowed || !gEnabled)) pipExitFreeMove(YES);
 }
 
-// —— 命中区扩展（v0.11）——
-// 根因（v0.5 三按钮点不到、v0.9 按钮不敢放黑边的共同根因）：PiP 窗口的 hitTest
-// 只在自己 bounds 内分发，壳画在窗口外的部分（顶部/侧边/底部黑边）虽然**能渲染**
-// （clipsToBounds=NO），但**收不到触摸**。
-// 破解：swizzle 画布（PGHitTestExtendableView）与 PiP 窗口（PGHostedWindow）的
-// -pointInside:withEvent:，让「落在壳的外框矩形内」也算命中 —— 于是壳的 hitTest
-// 能被调用到，按钮放在底部黑边也照样可点。只影响我们壳所占的那块区域，
-// 其余区域一律走原实现（不劫持任何系统手势）。
-static BOOL (*pipOrigPointInside)(id, SEL, CGPoint, UIEvent *) = NULL;
-static Class gHitSwizzled[4];
-static BOOL (*gHitOrig[4])(id, SEL, CGPoint, UIEvent *) = {NULL, NULL, NULL, NULL};
-static int gHitSwizzleCount = 0;
-
-static BOOL pipHitInsideFrame(id self, CGPoint point) {
-    if (!gExtendHit) return NO;
-    PIPFrameView *f = gInstalledFrame;
-    if (f == nil || f.hidden || f.hitRect.size.width < 1.0) return NO;
-    if (![f isDescendantOfView:(UIView *)self]) return NO;
-    CGRect hr = [f convertRect:f.hitRect toView:(UIView *)self];
-    return CGRectContainsPoint(hr, point);
-}
-
-// 取该对象应走的原实现。v0.45：沿 isa 链向上找最近的已 swizzle 类 —— 旧代码按
-// object_getClass 精确匹配，子类 / KVO 动态子类都会落空并错误地回落到 UIView 实现。
-static BOOL (*pipOrigForObject(id obj))(id, SEL, CGPoint, UIEvent *) {
-    for (Class c = object_getClass(obj); c != Nil; c = class_getSuperclass(c)) {
-        for (int i = 0; i < gHitSwizzleCount; i++) {
-            if (gHitSwizzled[i] == c && gHitOrig[i] != NULL) return gHitOrig[i];
-        }
-    }
-    return pipOrigPointInside;
-}
-
-static BOOL pipPIPPointInside(id self, SEL _cmd, CGPoint point, UIEvent *event) {
-    BOOL (*orig)(id, SEL, CGPoint, UIEvent *) = pipOrigForObject(self);
-    if (orig != NULL && orig(self, _cmd, point, event)) return YES;
-    return pipHitInsideFrame(self, point);
-}
-
-// 注意：class_getInstanceMethod 对「未自身实现」的类会返回【继承来的】Method，
-// 直接 method_setImplementation 会污染 UIView —— 故这里先判断是否自身实现：
-//   自身实现 → method_setImplementation（保留原语义，存进 gHitOrig）
-//   继承而来 → class_addMethod 覆盖一份（UIView 原实现保持不变）
-static void pipSwizzlePointInsideOn(Class cls) {
-    if (cls == Nil) return;
-    for (int i = 0; i < gHitSwizzleCount; i++) {
-        if (gHitSwizzled[i] == cls) return;
-    }
-    if (gHitSwizzleCount >= 4) return;
-
-    SEL sel = @selector(pointInside:withEvent:);
-    // v0.45：类型编码取原方法自己的（旧代码硬写 "c@:@?"，与 CGPoint 参数对不上）
-    Method inherited = class_getInstanceMethod(cls, sel);
-    if (inherited == NULL) return;
-    const char *types = method_getTypeEncoding(inherited);
-    BOOL own = NO;
-    unsigned int n = 0;
-    Method *ms = class_copyMethodList(cls, &n);
-    for (unsigned int i = 0; i < n; i++) {
-        if (sel_isEqual(method_getName(ms[i]), sel)) { own = YES; break; }
-    }
-    free(ms);
-
-    if (own) {
-        Method m = class_getInstanceMethod(cls, sel);
-        gHitOrig[gHitSwizzleCount] = (BOOL (*)(id, SEL, CGPoint, UIEvent *))method_getImplementation(m);
-        method_setImplementation(m, (IMP)pipPIPPointInside);
-    } else {
-        // v0.45：继承分支记下【父类当前的】实现（可能是 UIWindow 等自己的重写），而不是一律 UIView 的。
-        // 若父类已被我们 swizzle 过，取它记录的原实现，避免递归回到自己。
-        IMP superImp = class_getMethodImplementation(class_getSuperclass(cls), sel);
-        BOOL (*orig)(id, SEL, CGPoint, UIEvent *) = (BOOL (*)(id, SEL, CGPoint, UIEvent *))superImp;
-        if (superImp == (IMP)pipPIPPointInside) {
-            orig = NULL;
-            for (Class c = class_getSuperclass(cls); c != Nil && orig == NULL; c = class_getSuperclass(c)) {
-                for (int i = 0; i < gHitSwizzleCount; i++) {
-                    if (gHitSwizzled[i] == c && gHitOrig[i] != NULL) { orig = gHitOrig[i]; break; }
-                }
-            }
-            if (orig == NULL) orig = pipOrigPointInside;
-        }
-        class_addMethod(cls, sel, (IMP)pipPIPPointInside, types);
-        gHitOrig[gHitSwizzleCount] = orig;
-    }
-    gHitSwizzled[gHitSwizzleCount++] = cls;
-    PIPLog(@"hit swizzle: %@（自身实现=%d）", NSStringFromClass(cls), own);
-}
-
-// v0.45：窗口类白名单 —— 只给 PiP 自己的窗口类加 swizzle（真机为 PGHostedWindow）。
-// 若窗口是 SpringBoard 共用类，class 级 swizzle 会让所有窗口的每次 hitTest 都多走一趟。
-static void pipSwizzleWindowClass(Class wc) {
-    if (wc == Nil) return;
-    NSString *n = NSStringFromClass(wc);
-    BOOL ok = [n hasPrefix:@"PG"] || [n rangeOfString:@"PIP" options:NSCaseInsensitiveSearch].location != NSNotFound
-           || [n rangeOfString:@"PictureInPicture"].location != NSNotFound;
-    if (!ok) {
-        static BOOL logged = NO;
-        if (!logged) { logged = YES; PIPLog(@"hit swizzle skipped for window class %@ (not PiP-specific)", n); }
-        return;
-    }
-    pipSwizzlePointInsideOn(wc);
-}
-
-// 造型对齐参考图（安卓 PiP 同款）：黑色圆角「手机壳」**套在视频外面**——
-//   视频矩形不动，壳画在容器层、向外扩：顶/左右 = gFrameW，底部 = gBarH。
-// 实现：CAShapeLayer even-odd（外圈圆角矩形挖掉【视频矩形】这个洞）+ 内沿发丝高光 + 投影。
-// 注意：shadowPath 必须只用外圈路径 —— v0.4 用带洞路径当 shadowPath，投影顺着洞
-// 投进视频区，画面像蒙了层黑遮罩（v0.5 用户反馈实锤）。
-// （@interface PIPFrameView 已上移到命中区 swizzle 之前声明）
-
-// v0.16：三颗按钮已移除（实测抖音等短视频 App 不实现 nextTrack/previousTrack，
-// 切歌不可用 ⇒ 改用系统自带控制条），故 play/pause 图标缓存函数一并移除。
-
-// —— 按钮宿主（v0.6 重大简化）——
-// v0.5 把按钮放独立悬浮 UIWindow：真机两轮都没渲染出来（iOS 16 无 windowScene 的
-// 窗口大概率不显示），30fps 心跳还造成拖动卡顿。v0.6 按钮直接做成壳的子视图、
-// 叠在【视频底部内侧】（窗口边界内 ⇒ 触摸必然可达、渲染必然可见），拖动跟随是
-// 原生视图树行为，零同步成本。底部黑边（lip）在窗口外，纯装饰、不承担按钮。
-
 @implementation PIPFrameView
-
-+ (Class)layerClass {
-    return [CAShapeLayer class];
-}
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
         self.backgroundColor = UIColor.clearColor;
-        self.clipsToBounds = NO;      // 壳在视频外面，经常超出画布 bounds，绝不能裁
-        self.caseLayer = (CAShapeLayer *)self.layer;
-        self.caseLayer.fillColor = [UIColor colorWithWhite:0.07 alpha:1.0].CGColor;
-        self.caseLayer.fillRule = kCAFillRuleEvenOdd;
-        self.caseLayer.masksToBounds = NO;
-        // v0.6：投影彻底删除 —— shadowPath 是无洞外圈矩形，剪影把整个视频区罩住，
-        // 35% 黑从透明洞透出来 = 均匀蒙灰（「画面像蒙了一层灰」真凶）。
-        // 质感改由：近黑壳 + 内沿发丝高光 + 圆角承担。
-        self.edgeLayer = [CAShapeLayer layer];
-        self.edgeLayer.fillColor = nil;
-        self.edgeLayer.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
-        self.edgeLayer.lineWidth = 1.0;
-        self.edgeLayer.masksToBounds = NO;
-        [self.layer addSublayer:self.edgeLayer];
-        // 按钮底衬条：叠在视频底部的半透明黑条（圆角胶囊）
+        self.clipsToBounds = NO;
+        // 进度条底衬：叠在画面内底部的半透明黑条（圆角胶囊）
         self.barLayer = [CAShapeLayer layer];
         self.barLayer.fillColor = [UIColor colorWithWhite:0.0 alpha:0.38].CGColor;
         self.barLayer.masksToBounds = NO;
@@ -842,7 +708,7 @@ static void pipSwizzleWindowClass(Class wc) {
         self.timeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         self.timeLabel.font = [UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightMedium];
         self.timeLabel.textColor = UIColor.whiteColor;
-        [self pipApplyProgressColors];   // v0.32：按外框颜色定初始进度条配色
+        [self pipApplyProgressColors];
         self.timeLabel.textAlignment = NSTextAlignmentCenter;
         self.timeLabel.hidden = YES;
         [self addSubview:self.timeLabel];
@@ -956,67 +822,36 @@ static void pipSwizzleWindowClass(Class wc) {
     }
 }
 
-// 整层透明铺在容器上：只有摸到按钮/进度条才接管，其余穿透（保住 PiP 原生拖动/单击/双击手势）
-// v0.16 自由摆放态例外：此时壳必须接收视频区的拖动/长按/双指，否则无法移动窗口。
+// 整层透明铺在画布上：只接管「有功能开着」的区域，其余穿透给系统（保住原生拖动 / 控制条）。
+// v0.46：外框模式已移除，只剩画面内逻辑：
+//   自由态 → 全接管；进度条热区 → 接管；顶部两角 → 永远让给系统原生按钮；
+//   其余画面：长按自由摆放开着就整块接管（长按要落在任何位置），否则只接管开着的点按分区。
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     // v0.43：任何一次触摸（含穿透给系统的）都先记一次交互时间 —— 静置淡出的「唤醒」依据。
     gLastInteractAt = [[NSDate date] timeIntervalSinceReferenceDate];
     UIView *hit = [super hitTest:point withEvent:event];
-    if (hit == self) {
-        if (gFreeMove) return self;      // 自由态：接管视频区手势
-        // v0.15：进度条命中区（trackRect 上下各扩 12pt 方便手指点中）也算命中，
-        // 否则会被上面的「穿透」逻辑吞掉，拖不动。
-        if (CGRectGetWidth(self.trackRect) > 1.0) {
-            // v0.25：热区必须与手势仲裁（gestureRecognizerShouldBegin:）**完全一致**。
-            // 旧代码这里是 (0, -12)，而仲裁用的是 (-8, -20) ⇒ 落在 ±12~±20 这一圈的触摸
-            // 既进不了进度条手势（hitTest 已 return nil，手势根本收不到），又被放给系统
-            // ⇒ 「拖进度条时窗口跟着动」（真机反馈）。两边统一成 (-8, -20)。
-            CGRect hot = [self pipTrackHotRect];
-            if (CGRectContainsPoint(hot, point)) return self;
-        }
-        // v0.32：视频主体 —— 仅左右两侧（外 35%）归本壳接管快进退，
-        // 中间 30% 留作死区穿透给系统原生 PiP 控制（播放/暂停等），否则系统自带控制条点不到。
-        // 拖动仍由系统 pan（挂在窗口祖先上）接管窗口 ⇒ 既保留拖动换位、又支持点按快进退。
-        UIView *host = gVideoHost;
-        // v0.41b：极简模式即使没探到时长（trackRect=0），也要接管视频区手势 —— 否则
-        // 中间双击还原/左右快进退全部失效，表现就像「原生操作、没效果」。
-        BOOL hasTrack = CGRectGetWidth(self.trackRect) > 1.0;
-        if (host != nil && (hasTrack || gBareMode)) {
-            CGRect vr = [host convertRect:host.bounds toView:self];
-            if (CGRectContainsPoint(vr, point)) {
-                NSInteger zone = pipSkipZone(point, vr);
-                if (zone != 0) return self;   // 左/右 → 接管快进退
-                // v0.41 极简模式：中间（非顶部）归本壳，供 fullTap 双击还原
-                if (gBareMode && pipBareRestoreZone(point, vr)) return self;
-                if (gBareMode) return self;   // 极简：无时长时中间也归本壳（双击还原仍可用）
-                return nil;                   // 外框模式其余死区 → 穿透给系统原生控制
-            }
-            // v0.38：外框 / 底部黑边（我们自己画出去的部分，系统在这一圈没有任何控件）
-            // 旧逻辑一律 return nil ⇒ 双击在那里收不到触摸。改为放行，专门给 fullTap 用：
-            // 单击在这里没有任何手势绑定（skipTap 已限定必须落在视频主体内），
-            // 系统 pan 挂在祖先视图上、不受 hitTest 影响 ⇒ 拖窗与系统控制条都不受影响。
-            if (!CGRectIsEmpty(self.hitRect) && CGRectContainsPoint(self.hitRect, point)) {
-                return self;
-            }
-        }
-        return nil;
-    }
-    return hit;
+    if (hit != self) return hit;
+    if (gFreeMove) return self;
+    if (CGRectGetWidth(self.trackRect) > 1.0
+        && CGRectContainsPoint([self pipTrackHotRect], point)) return self;
+    UIView *host = gVideoHost;
+    if (host == nil) return nil;
+    CGRect vr = [host convertRect:host.bounds toView:self];
+    if (!CGRectContainsPoint(vr, point)) return nil;
+    if (pipSystemCornerZone(point, vr)) return nil;
+    if (gFreeMoveAllowed) return self;
+    BOOL haveDur = gMRDuration > 1.0;
+    if (gTapSkip && haveDur && pipSkipZone(point, vr) != 0) return self;
+    if (gTapPlayPause && pipPlayPauseZone(point, vr)) return self;
+    if (gDoubleTapRestore && pipBareRestoreZone(point, vr)) return self;
+    return nil;
 }
 
-// v0.11：本壳画到窗口外（底部黑边）的那部分默认收不到触摸 —— 这里把 hitRect
-// 也算作命中，使「壳的 hitTest 能被调用到」，按钮放黑边才可点。
-- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
-    if ([super pointInside:point withEvent:event]) return YES;
-    if (self.hidden || self.hitRect.size.width < 1.0) return NO;
-    return CGRectContainsPoint(self.hitRect, point);
-}
-
-// v0.41：进度条热区统一入口 —— 外框模式 ±(8,20)；极简模式进度条在画面内底部，
-// 上扩 20 会吃掉视频主体、下探到画面外，故收窄为 ±(8,12)。
+// v0.41：进度条热区统一入口（hitTest / 各手势仲裁 / seek / A-B 共用）。
+// 进度条在画面内底部，上扩过多会吃掉视频主体，故 ±(8,12)。
 - (CGRect)pipTrackHotRect {
     if (CGRectGetWidth(self.trackRect) <= 1.0) return CGRectZero;
-    return CGRectInset(self.trackRect, -8.0, gBareMode ? -12.0 : -20.0);
+    return CGRectInset(self.trackRect, -8.0, -12.0);
 }
 
 // 自愈：安装瞬间父 bounds 可能是 0，autoresize 救不回来 —— 每次布局先对齐父 bounds
@@ -1042,9 +877,9 @@ static void pipSwizzleWindowClass(Class wc) {
             && CGRectContainsPoint([self pipTrackHotRect], [gr locationInView:self])) return NO;
         return YES;
     }
-    // v0.26：关闭按钮的 tap —— 只认「自由态（v0.45：或极简模式）+ 落在按钮命中区内」
+    // v0.26：关闭按钮的 tap —— 只认「自由态 + 落在按钮命中区内」（v0.46：非自由态用系统原生 ✕）
     if (gr == self.closeTap) {
-        if (!(gFreeMove || gBareMode) || CGRectIsEmpty(self.closeFrame)) return NO;
+        if (!gFreeMove || CGRectIsEmpty(self.closeFrame)) return NO;
         return CGRectContainsPoint(self.closeFrame, [gr locationInView:self]);
     }
     if (gr == self.seekPan || gr == self.seekTap) {
@@ -1057,12 +892,13 @@ static void pipSwizzleWindowClass(Class wc) {
     }
     if (gr == self.skipTap) {
         // 进度条热区交给 seekTap；关闭按钮交给 closeTap；其余（视频主体）才归快进退
+        if (!gTapSkip || gMRDuration <= 1.0) return NO;   // v0.46：开关
         CGPoint p = [gr locationInView:self];
         if (CGRectGetWidth(self.trackRect) > 1.0) {
             CGRect hot = [self pipTrackHotRect];
             if (CGRectContainsPoint(hot, p)) return NO;
         }
-        if ((gFreeMove || gBareMode) && !CGRectIsEmpty(self.closeFrame)
+        if (gFreeMove && !CGRectIsEmpty(self.closeFrame)
             && CGRectContainsPoint(self.closeFrame, p)) return NO;
         // v0.32：中间死区（交给系统原生控制）不让本手势起手，避免吞掉系统自带控制条的点击
         // v0.38：外框/黑边现在也命中本壳（给双击用）⇒ 必须限定落在视频主体内，
@@ -1078,40 +914,27 @@ static void pipSwizzleWindowClass(Class wc) {
         return YES;
     }
     if (gr == self.playTap) {
-        // v0.44：仅极简模式、落「顶部 1/3」全宽死区才起手。
+        // v0.44：落「顶部 1/3」才起手（v0.46：去掉两角，让给系统原生按钮）。
         // 必须避开：进度条热区（已在画面底）、关闭按钮、长按刚松手的 0.6s。
-        if (!gBareMode || gFreeMove) return NO;
+        if (!gTapPlayPause || gFreeMove) return NO;
         double nowTs = [[NSDate date] timeIntervalSinceReferenceDate];
         if (nowTs - gLastLongPressEndAt < 0.6) return NO;
         CGPoint p = [gr locationInView:self];
         UIView *host = gVideoHost;
         if (host == nil) return NO;
         CGRect vr = [host convertRect:host.bounds toView:self];
-        if (!CGRectContainsPoint(vr, p)) return NO;
-        if (p.y >= CGRectGetMinY(vr) + vr.size.height * 0.33) return NO;  // 顶部 1/3 之外不接管
-        if (!CGRectIsEmpty(self.closeFrame) && CGRectContainsPoint(self.closeFrame, p)) return NO;
-        return YES;
+        return pipPlayPauseZone(p, vr);
     }
     if (gr == self.fullTap) {
-        // v0.38 双击：进度条归 seek、关闭按钮归 closeTap；其余（外框/黑边）都认。
+        // v0.41：双击还原落「视频横向中间 30%（避开顶部 1/3）」。左右两侧 fullTap 直接 NO
+        // ⇒ skipTap 立即起手，单击快进退零延迟。v0.46：开关关闭时立即失败，skipTap 也不必等。
+        if (!gDoubleTapRestore) return NO;
         CGPoint p = [gr locationInView:self];
-        if (CGRectGetWidth(self.trackRect) > 1.0) {
-            CGRect hot = [self pipTrackHotRect];
-            if (CGRectContainsPoint(hot, p)) return NO;
-        }
-        if ((gFreeMove || gBareMode) && !CGRectIsEmpty(self.closeFrame)
-            && CGRectContainsPoint(self.closeFrame, p)) return NO;
+        if (CGRectGetWidth(self.trackRect) > 1.0
+            && CGRectContainsPoint([self pipTrackHotRect], p)) return NO;
         UIView *host = gVideoHost;
-        CGRect vr = (host != nil) ? [host convertRect:host.bounds toView:self] : CGRectZero;
-        // v0.41 极简模式：无外框可点，双击还原改落「视频横向中间 30%（避开顶部 1/3）」。
-        // 左右两侧 fullTap 直接 return NO ⇒ skipTap 立即起手，单击快进退零延迟不变。
-        if (gBareMode) {
-            return (host != nil) ? pipBareRestoreZone(p, vr) : NO;
-        }
-        // v0.38b 外框模式：双击还原只落在「视频矩形之外」（外框 + 底部黑边），不在视频主体内。
-        // requireGestureRecognizerToFail 保留：视频区内 fullTap 直接 NO ⇒ skipTap 立即起手。
-        if (host != nil && CGRectContainsPoint(vr, p)) return NO;
-        return YES;
+        if (host == nil) return NO;
+        return pipBareRestoreZone(p, [host convertRect:host.bounds toView:self]);
     }
     if (gr == gFreePan) {
         // v0.26：从关闭按钮起手不要拖着窗口跑（按钮优先）
@@ -1183,7 +1006,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
 
 // v0.26：关闭按钮的 tap 手势（UIButton 移除后改由手势承接点按）
 - (void)pipCloseTap:(UITapGestureRecognizer *)gr {
-    if (!(gFreeMove || gBareMode)) return;
+    if (!gFreeMove) return;
     if (CGRectIsEmpty(self.closeFrame)) return;
     if (!CGRectContainsPoint(self.closeFrame, [gr locationInView:self])) return;
     [self pipCloseAction:nil];
@@ -1369,7 +1192,7 @@ static NSString *pipTimeText(double sec) {
         gSeekBusy = NO;
     }
     // v0.23：关闭按钮位置每帧跟随视频矩形（不依赖 layoutSubviews 时机，确保解除吸附立即出现）
-    if (gFreeMove || gBareMode) [self pipLayoutCloseButton];   // v0.26：自由态每帧跟随（v0.45：极简模式也有 ✕）
+    if (gFreeMove) [self pipLayoutCloseButton];   // v0.26：自由态每帧跟随
     BOOL haveDur = (gMRDuration > 1.0);
     // ⚠️ v0.15 真机修复：首帧 layoutSubviews 时 gMRDuration 还是 0 ⇒ trackRect 被置零；
     // 之后 MediaRemote 探到时长（dur=23.3）也不再触发布局 ⇒ 进度条永远不显示。
@@ -1389,7 +1212,7 @@ static NSString *pipTimeText(double sec) {
     // 真宿主 PGLayerHostView（183x103）到位后 setNeedsLayout 未再触发 / 1514 行早退 ⇒
     // 状态卡死。这里每帧按 host.frame 纠正（frame 必有尺寸；不用 bounds——CALayer
     // host 的 bounds 常为 0 会被 1514 早退绕过；也不要求 window 非 nil）。
-    if (gBareMode) {
+    {
         UIView *liveHost = gVideoHost;
         if (liveHost != nil) {
             CGRect hf = liveHost.frame;
@@ -1397,14 +1220,15 @@ static NSString *pipTimeText(double sec) {
             BOOL expandedNow = CGRectGetWidth(hf) > scr.width * 0.95
                             && CGRectGetHeight(hf) > scr.height * 0.95;
             if (expandedNow != gExpandedUI) gExpandedUI = expandedNow;
-            BOOL hiddenNow = !gEnabled || !gShowBarProgress || gExpandedUI;
+            // v0.46：进度条关了壳也不隐藏 —— 手势照常（旧极简模式关进度条 = 手势全失效）
+            BOOL hiddenNow = !gEnabled || gExpandedUI;
             if (self.hidden != hiddenNow) self.hidden = hiddenNow;
         }
     }
     // v0.43：极简模式静置淡出 —— 进度条压在画面内底部会挡字幕，无触摸 3s 后把
     // bar/track/fill/A-B 带整体淡到 0.10；手指一碰画面（hitTest 已刷新时间戳）立即恢复；
     // 拖动中（seeking）不计入静置，持续刷新时间戳，松手后从 0 重新计时。
-    if (gBareMode) {
+    if (gAutoDim) {
         double nowTs = [[NSDate date] timeIntervalSinceReferenceDate];
         if (gLastInteractAt <= 0.0) gLastInteractAt = nowTs;   // 首帧给 3 秒宽限
         if (self.seeking) gLastInteractAt = nowTs;             // 拖动中持续刷新
@@ -1424,7 +1248,7 @@ static NSString *pipTimeText(double sec) {
             [CATransaction commit];
         }
     } else if (gBarsDimmed) {
-        // 退出极简模式：立即把可能残留的淡出透明度还原
+        // 关掉「静置淡出」：立即把可能残留的淡出透明度还原
         gBarsDimmed = NO;
         self.barLayer.opacity = 1.0;
         self.trackLayer.opacity = 1.0;
@@ -1439,6 +1263,9 @@ static NSString *pipTimeText(double sec) {
     if (!show) {
         self.thumbLayer.hidden = YES;
         self.timeLabel.hidden = YES;
+        self.abBandLayer.hidden = YES;   // v0.46：进度条关掉时 A-B 带 / 标签也收起（旧代码残留）
+        self.abLabel.hidden = YES;
+        self.barLayer.hidden = YES;
         return;
     }
     CGFloat w = CGRectGetWidth(self.trackRect);
@@ -1521,20 +1348,12 @@ static NSString *pipTimeText(double sec) {
     }
 }
 
-// v0.32：进度条配色随外框反色 —— 外框为白色（0）时改用深色，否则白色；
-// 否则白底白条在白色皮肤下完全看不见。thumb / 时间标签同步反色。
+// 进度条配色（v0.46：外框配色已移除，固定白色 + 深色底衬）
 - (void)pipApplyProgressColors {
-    if (gFrameColor == 0) {
-        self.trackLayer.fillColor = [UIColor colorWithWhite:0.0 alpha:0.22].CGColor;
-        self.fillLayer.fillColor  = [UIColor colorWithWhite:0.0 alpha:0.85].CGColor;
-        self.thumbLayer.backgroundColor = [UIColor colorWithWhite:0.12 alpha:1.0].CGColor;
-        self.timeLabel.textColor = [UIColor colorWithWhite:0.12 alpha:1.0];
-    } else {
-        self.trackLayer.fillColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
-        self.fillLayer.fillColor  = [UIColor colorWithWhite:1.0 alpha:0.92].CGColor;
-        self.thumbLayer.backgroundColor = [UIColor whiteColor].CGColor;
-        self.timeLabel.textColor = [UIColor whiteColor];
-    }
+    self.trackLayer.fillColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+    self.fillLayer.fillColor  = [UIColor colorWithWhite:1.0 alpha:0.92].CGColor;
+    self.thumbLayer.backgroundColor = [UIColor whiteColor].CGColor;
+    self.timeLabel.textColor = [UIColor whiteColor];
 }
 
 // x 坐标 → 目标秒数（夹在轨道范围内）
@@ -1641,7 +1460,7 @@ static NSString *pipTimeText(double sec) {
     CGRect f = CGRectMake(CGRectGetMaxX(vr) - bs - 6.0, CGRectGetMinY(vr) + 6.0, bs, bs);
     self.closeFrame = f;
 
-    BOOL show = (gFreeMove || gBareMode) && gEnabled && !gExpandedUI;   // v0.45：极简模式也显示 ✕（系统 ✕ 被壳盖住）
+    BOOL show = gFreeMove && gEnabled && !gExpandedUI;   // v0.46：非自由态用系统原生 ✕（顶部两角已让出）
     self.closeBgLayer.hidden = !show;
     self.closeXLayer.hidden = !show;
     if (!show) return;
@@ -1768,109 +1587,47 @@ static NSString *pipTimeText(double sec) {
     [super layoutSubviews];
     [self pipSelfHeal];
 
-    CGFloat sw = gFrameW, bh = gBarH;
     UIView *host = gVideoHost;
     UIView *sup = self.superview;
-    // v0.8：只要还不是真视频宿主（PGLayerHost*）就继续解析 ——
-    // v0.7 只在 host 无尺寸时重扫，而 fallback 全屏容器装完就有尺寸 ⇒ 重扫停摆 ⇒
-    // 壳锁死在全屏容器上（外框消失真凶）。这里保留逐条日志（layoutSubviews 非每帧路径）
+    // v0.8：只要还不是真视频宿主（PGLayerHost*）就继续解析（layoutSubviews 非每帧路径，保留日志）
     if (gContentVC != nil && !pipHostIsReal(host)) {
         UIView *h = pipPickHostView(gContentVC);
         if (h != nil) { host = h; gVideoHost = h; }
     }
     if (sup == nil || host == nil || host.window == nil) return;
 
-
-    // 视频矩形换算到本画布坐标 —— 壳就是绕着它向外扩的
+    // 视频矩形换算到本画布坐标
     CGRect vr = [host convertRect:host.bounds toView:self];
     CGFloat vrW = CGRectGetWidth(vr), vrH = CGRectGetHeight(vr);
     if (vrW < 8.0 || vrH < 8.0) return;
 
-    // v0.23：自由态关闭按钮 — 钉在视频右上角（外框内）。位置统一定在 pipLayoutCloseButton
     [self pipLayoutCloseButton];
 
-    // v0.8：全屏判定收紧 —— 旧「>60% 屏宽」会把放大档 PiP（约 2/3~9/10 屏宽，
-    // 用户截图实锤）误判成全屏而整壳隐藏。只有宽、高同时 ≈ 屏幕才算全屏播放。
+    // v0.8：只有宽、高同时 ≈ 屏幕才算全屏播放（放大档 PiP 不算）
     CGSize scr = [UIScreen mainScreen].bounds.size;
     gExpandedUI = vrW > scr.width * 0.95 && vrH > scr.height * 0.95;
-    // v0.41b：极简模式的可见性只看进度条开关（外框本就不画），避免用户关了「显示外框」
-    // 后整壳被隐藏 ⇒ 进度条也没了、表现像没效果。
-    BOOL hiddenNow = gBareMode
-        ? (!gEnabled || !gShowBarProgress || gExpandedUI)
-        : (!gEnabled || (!gShowFrame && !gShowBarProgress) || gExpandedUI);
-    self.hidden = hiddenNow;
+    self.hidden = !gEnabled || gExpandedUI;
 
-    CGRect outer = CGRectMake(CGRectGetMinX(vr) - sw, CGRectGetMinY(vr) - sw,
-                              vrW + sw * 2.0, vrH + sw + bh);
-    // 命中区：外框模式 = 整个外框（含底部黑边）；极简模式无外框，清空避免吞掉画面触摸
-    self.hitRect = gBareMode ? CGRectZero : outer;
-    // 圆角：内洞贴视频自身圆角，外圈随边宽外扩
-    CGFloat innerR = host.layer.cornerRadius;
-    if (innerR < 2.0 || innerR > 40.0) innerR = 16.0;
-    CGFloat outerR = innerR + sw;
-
-    // sw==0（外框宽度拉到 0）时：顶/左右边框消失，但**底部黑边 + 进度条照常**。
-    // v0.18 误用 `sw >= 0.5` 一刀切把整圈壳都关掉 ⇒ 用户反馈「外边框又没了」。
-    // 正确做法：壳照常绘制（覆盖整个黑边区），只是向外扩的 sw=0 ⇒ 顶/左右无边框。
-    // v0.41：极简模式强制不画外框（caseLayer/edgeLayer），但仍画进度条
-    BOOL wantCase = gShowFrame && !gBareMode && !gExpandedUI;
-    self.caseLayer.hidden = !wantCase;
-    self.edgeLayer.hidden = !wantCase;
-    if (wantCase && outer.size.width > 8.0 && outer.size.height > 8.0) {
-        UIBezierPath *op = [UIBezierPath bezierPathWithRoundedRect:outer cornerRadius:outerR];
-        UIBezierPath *ip = [UIBezierPath bezierPathWithRoundedRect:vr cornerRadius:innerR];
-        [op appendPath:ip];   // even-odd：视频矩形挖空，画面原样透出
-        self.caseLayer.path = op.CGPath;
-        self.caseLayer.shadowPath = nil;   // v0.6：无投影（蒙灰根因已删）
-        // sw==0 时不画内沿高光（否则 even-odd 外圈与内洞重合，边缘会留一圈发丝描边）
-        self.edgeLayer.path = (sw >= 0.5) ? ip.CGPath : nil;
-        // v0.30：外框配色（颜色预设 × 不透明度），偏好热更新经 setNeedsLayout 重算
-        self.caseLayer.fillColor = pipFrameFill().CGColor;
-        self.edgeLayer.strokeColor = pipFrameEdge().CGColor;
-    } else {
-        self.caseLayer.path = nil;
-        self.edgeLayer.path = nil;
-    }
-
-    // —— 底部黑边（v0.16）：只放进度条，三颗按钮已移除（切歌不可用，改用系统控制条）——
+    // 进度条：画在画面内底部（离底边 inset），轨道 5pt
     CGFloat inset = 8.0;
-    CGFloat chin = MAX(bh, 22.0);
     BOOL showProg = gShowBarProgress && gMRDuration > 1.0 && gEnabled && !gExpandedUI;
     if (showProg) {
-        // 进度条居中于黑边，横向近乎铺满；上下留出可点按的热区
-        // v0.20：轨道由 3pt 加粗到 5pt（用户反馈「很难拉动」）—— 3pt 细线在
-        // PiP 这种小尺寸下几乎点不准，加粗后肉眼可见、手指也容易命中。
         CGFloat trackH = 5.0;
-        // v0.41：极简模式进度条画在视频画面内底部（离底边 inset）；外框模式仍在底部黑边里
-        CGFloat ty = gBareMode
-            ? CGRectGetMaxY(vr) - trackH - inset
-            : CGRectGetMaxY(vr) + chin / 2.0 - trackH / 2.0;
-        self.trackRect = CGRectMake(CGRectGetMinX(vr) + inset, ty,
-                                    vrW - inset * 2.0, trackH);
+        CGFloat ty = CGRectGetMaxY(vr) - trackH - inset;
+        self.trackRect = CGRectMake(CGRectGetMinX(vr) + inset, ty, vrW - inset * 2.0, trackH);
         self.trackLayer.path =
-            [UIBezierPath bezierPathWithRoundedRect:self.trackRect
-                                       cornerRadius:trackH / 2.0].CGPath;
-    } else {
-        self.trackRect = CGRectZero;
-        self.trackLayer.path = nil;
-    }
-    // v0.41：极简模式进度条压在视频画面上，加一条半透明底衬保证浅色画面也看得见；
-    // barLayer 位于 trackLayer 之下，不影响命中。外框模式维持隐藏（按钮已移除）。
-    if (gBareMode && !CGRectIsEmpty(self.trackRect)) {
+            [UIBezierPath bezierPathWithRoundedRect:self.trackRect cornerRadius:trackH / 2.0].CGPath;
         CGRect pad = CGRectInset(self.trackRect, -6.0, -5.0);
         self.barLayer.path = [UIBezierPath bezierPathWithRoundedRect:pad
                                                         cornerRadius:CGRectGetHeight(pad) / 2.0].CGPath;
         self.barLayer.hidden = NO;
     } else {
+        self.trackRect = CGRectZero;
+        self.trackLayer.path = nil;
+        self.barLayer.path = nil;
         self.barLayer.hidden = YES;
     }
-    [self pipApplyProgressColors];   // v0.32：外框颜色热更新时同步进度条反色
     [self pipRefreshProgress];
-
-    // 按钮已移除：把残留的 UIButton 一并清掉（防御：老版本装过的话）
-    for (UIView *v in self.subviews) {
-        if ([v isKindOfClass:[UIButton class]]) [v removeFromSuperview];
-    }
 }
 
 @end
@@ -1891,11 +1648,7 @@ static NSString *pipTimeText(double sec) {
 + (void)tick:(CADisplayLink *)link {
     (void)link;
     PIPFrameView *f = gInstalledFrame;
-    if (f == nil) { gLastVR = (CGRect){{0,0},{0,0}}; return; }
-    // v0.41b：极简模式只看进度条开关，别因「显示外框」关了就把心跳整个停掉
-    if (gBareMode ? !gShowBarProgress : (!gShowFrame && !gShowBarProgress)) {
-        gLastVR = (CGRect){{0,0},{0,0}}; return;
-    }
+    if (f == nil || !gEnabled) { gLastVR = (CGRect){{0,0},{0,0}}; return; }   // v0.46：停用时心跳空转即返回
     // v0.8 关键修复：只要还不是真视频宿主（PGLayerHost*）就节流重扫。
     // v0.7 只在 host 无尺寸时重扫 —— 但 fallback 全屏容器 PGHitTestExtendableView
     // 装完第一帧就有尺寸 ⇒ 重扫停摆 ⇒ 壳锁死在全屏容器上 ⇒ gExpandedUI 误判 ⇒ 整壳隐藏
@@ -1925,28 +1678,22 @@ static NSString *pipTimeText(double sec) {
     // v0.15：每帧轻量刷新进度条（只改三个 layer 的 path/frame，不做布局，开销极小）
     [gInstalledFrame pipRefreshProgress];
 
-    // v0.41b：极简模式进度条画在视频内底部，原生 chrome 可能把它盖住/抢触摸 ⇒
-    // 每帧把壳提到最前（安装时 bring 一次不够，原生控制条会动态提层）。仅极简模式，开销极小。
-    if (gBareMode && f.superview != nil && f.superview.subviews.lastObject != f) {
+    // v0.41b：进度条画在视频内底部，原生 chrome 可能把它盖住/抢触摸 ⇒
+    // 每帧确认壳在最前（原生控制条会动态提层）。
+    if (f.superview != nil && f.superview.subviews.lastObject != f) {
         [f.superview bringSubviewToFront:f];   // v0.45：已在最前就不动
     }
     // ASCII 诊断（CJK 字面量会被本工具链剥离，故用纯 ASCII key）—— 每 ~2s 一行
-    if (gBareMode && (gBareDiagN++ % 120) == 0) {
+    if (gFileLog && (gBareDiagN++ % 120) == 0) {
         NSUInteger idx = (f.superview != nil)
             ? [f.superview.subviews indexOfObject:f] : NSNotFound;
         UIView *lh = gVideoHost;
-        PIPLog(@"BARE diag dur=%.2f showBar=%d hidden=%d expanded=%d host=%@ trackW=%.0f subIdx=%lu/%lu win=%d",
+        PIPLog(@"diag dur=%.2f showBar=%d hidden=%d expanded=%d host=%@ trackW=%.0f subIdx=%lu/%lu win=%d",
                gMRDuration, gShowBarProgress, f.hidden, gExpandedUI,
                lh != nil ? NSStringFromClass(lh.class) : @"nil",
                CGRectGetWidth(f.trackRect),
                (unsigned long)idx, (unsigned long)(f.superview != nil ? f.superview.subviews.count : 0),
                f.window != nil);
-    }
-
-    // v0.11：装壳时若还没进窗口（canvas.window == nil），这里补 swizzle PiP 窗口
-    if (gExtendHit && gInstalledFrame != nil) {
-        UIWindow *w = gInstalledFrame.window;
-        if (w != nil) pipSwizzleWindowClass(w.class);   // v0.45：白名单
     }
 
     if (host == nil || host.window == nil) return;
@@ -2001,7 +1748,7 @@ static void pipDumpMethods(Class c, NSString *where) {
 
 // 视图层级 dump（4 层）：真机截图证明 v0.1 挂错了层 —— 用它定位「可见视频区域」到底是哪层
 static void pipDumpHierarchy(UIView *root, NSString *where) {
-    if (!gDebugLog || root == nil) return;
+    if (!gFileLog || root == nil) return;   // v0.46：HIER 并入诊断日志
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     NSMutableArray<NSArray *> *stack = [NSMutableArray arrayWithObject:@[root, @0]];
     while (stack.count > 0 && lines.count < 40) {
@@ -2112,8 +1859,9 @@ static void pipApplyFrameState(void) {
         PIPFrameView *f = gInstalledFrame;
         if (f == nil) return;
         [f setNeedsLayout];          // 壳的 hidden/几何/按钮全在 layoutSubviews 里按当前偏好算
-        PIPLog(@"reload applied: enabled=%d frame=%d progress=%d w=%.0f barh=%.0f",
-               gEnabled, gShowFrame, gShowBarProgress, (double)gFrameW, (double)gBarH);
+        PIPLog(@"reload applied: enabled=%d progress=%d dim=%d skip=%d(%.0fs) play=%d restore=%d episode=%d free=%d ab=%d",
+               gEnabled, gShowBarProgress, gAutoDim, gTapSkip, gSkipSeconds, gTapPlayPause,
+               gDoubleTapRestore, gEpisodeSwipe, gFreeMoveAllowed, gABRepeat);
     });
 }
 
@@ -2321,32 +2069,12 @@ static BOOL pipHandleEpisodePan(UIPanGestureRecognizer *sender) {
         pipSyncLinkSetActive(frame.window != nil);
         pipApplyFreeMovePref();   // v0.16：应用「长按解除吸附」初始偏好
 
-        // v0.11：命中区扩展 —— 壳画在窗口外（底部黑边）也能收触摸，按钮才敢放黑边。
-        // 捕获 UIView 的原始 pointInside 作为兜底原实现，再分别 swizzle 画布与 PiP 窗口。
-        if (pipOrigPointInside == NULL) {
-            Method um = class_getInstanceMethod([UIView class], @selector(pointInside:withEvent:));
-            if (um != NULL) {
-                pipOrigPointInside = (BOOL (*)(id, SEL, CGPoint, UIEvent *))method_getImplementation(um);
-            }
-        }
-        pipSwizzlePointInsideOn(canvas.class);
-        UIWindow *win = canvas.window;
-        if (win != nil) {
-            pipSwizzleWindowClass(win.class);   // v0.45：白名单
-            PIPLog(@"hit canvas=%@ win=%@ winBounds=%@ winFrame=%@",
-                   NSStringFromClass(canvas.class), NSStringFromClass(win.class),
-                   NSStringFromCGRect(win.bounds), NSStringFromCGRect(win.frame));
-        } else {
-            PIPLog(@"hit canvas=%@ win=nil（尚未入窗口，稍后由 tick 补 swizzle）",
-                   NSStringFromClass(canvas.class));
-        }
         gInstalledHostDesc = [NSString stringWithFormat:@"%@ over %@ (video=%@)",
                               NSStringFromClass(frame.class), NSStringFromClass(canvas.class),
                               NSStringFromClass(videoHost.class)];
-        PIPLog(@"frame installed outer video=%@ canvas=%@ videoRect=%@ (w=%.0f barh=%.0f)",
+        PIPLog(@"frame installed video=%@ canvas=%@ videoRect=%@",
                NSStringFromClass(videoHost.class), NSStringFromClass(canvas.class),
-               NSStringFromCGRect([videoHost convertRect:videoHost.bounds toView:canvas]),
-               (double)gFrameW, (double)gBarH);
+               NSStringFromCGRect([videoHost convertRect:videoHost.bounds toView:canvas]));
 
         static BOOL gSniffed = NO;
         if (!gSniffed) {
@@ -2463,6 +2191,7 @@ static void pipInitPegasusOnce(void) {
 
 %ctor {
     pipMigratePrefsFile();   // v0.38：包名换 zlhkf，旧偏好文件搬过来，避免设置被清空
+    pipUpgradePrefsSchema(); // v0.46：删除外框模式废弃 key
     pipReadPrefs();
     %init;
     pipInitPegasusOnce();   // 若已加载则此刻挂上；否则等 PiP 起来由 loadView 补挂
@@ -2472,6 +2201,5 @@ static void pipInitPegasusOnce(void) {
         pipDarwinCallback, CFSTR(PIP_NOTIFY), NULL,
         CFNotificationSuspensionBehaviorDeliverImmediately);
     PIPLogBoot(@"loaded for SpringBoard | build=" PIP_BUILD_TAG
-               " enabled=%d frame=%d progress=%d w=%.0f barh=%.0f filelog=%d",
-               gEnabled, gShowFrame, gShowBarProgress, (double)gFrameW, (double)gBarH, gFileLog);
+               " enabled=%d progress=%d filelog=%d", gEnabled, gShowBarProgress, gFileLog);
 }
